@@ -118,13 +118,15 @@ def preprocess_patch(t,i,j,fftw_filter,ds_surf,ds_uv, size = 256, t_size = 5*24,
     u_f = fftw_filter.apply(ds_plot_uv['U'].values)
     v_f = fftw_filter.apply(ds_plot_uv['V'].values)
     ds_plot['Eta_subinertial'] = (ds_plot['Eta'].dims, eta_f)
-    ds_plot['U_subinertial'] = (ds_plot_uv['U'].dims, u_f)
-    ds_plot['V_subinertial'] = (ds_plot_uv['V'].dims, v_f)
-    ds_plot['U'] = (ds_plot_uv['U'].dims, ds_plot_uv['U'].values)
-    ds_plot['V'] = (ds_plot_uv['V'].dims, ds_plot_uv['V'].values)
+    ds_plot['U_subinertial'] = (ds_plot['Eta'].dims, u_f)
+    ds_plot['V_subinertial'] = (ds_plot['Eta'].dims, v_f)
+    ds_plot['U'] = (ds_plot['Eta'].dims, ds_plot_uv['U'].values)
+    ds_plot['V'] = (ds_plot['Eta'].dims, ds_plot_uv['V'].values)
+    ds_plot['oceTAUX'] = (ds_plot['Eta'].dims, ds_plot['oceTAUX'].values)
+    ds_plot['oceTAUY'] = (ds_plot['Eta'].dims, ds_plot['oceTAUY'].values)
 
     ds_plot = ds_plot.isel(time=slice(t_size,-t_size)) # trim extra time padding added to avoid FFT artifacts
-    ds_plot_coarse = ds_plot.coarsen({'time':time_window}).mean()
+    ds_plot_coarse = ds_plot.coarsen({'time':time_window}).mean().drop_vars(['i_g','j_g']).drop_dims(['i_g', 'j_g'])#.reset_coords(drop = True)
 
     for t in range(ds_plot_coarse['time'].shape[0]):
         ds_plot_coarse['Eta'][t,] = ds_plot['Eta'].isel(time=t*time_window + np.random.randint(time_window)) #pick random time step to save unbalanced SSH field
