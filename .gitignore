@@ -1,3 +1,10 @@
+input_data/
+plots*
+sandbox.ipynb
+movie.py
+*.avi
+*.mp4
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
