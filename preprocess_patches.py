@@ -23,7 +23,7 @@ if train:
 else:
     ds_surf = ds_surf.sel(time = slice(None,'2011-11-14'))
     ds_uv = ds_uv.sel(time = slice(None,'2011-11-14'))
-    save_dir = 'input_data/train_agulhas_cache_12hr_comp/'
+    save_dir = 'input_data/val_agulhas_cache_12hr_comp/'
     
 dt = (ds_surf['Eta'].time[1] - ds_surf['Eta'].time[0]).dt.total_seconds().item()
 
@@ -47,5 +47,5 @@ while counter < max_counter:
     ds = preprocess_patch(t,i,j,fftw_filter,ds_surf,ds_uv, size = 256, t_size = 5*24, time_window = 12)
 
     n_files = len(os.listdir(save_dir))
-    ds.to_netcdf(savedir+f'patch{n_files+1}.nc')
+    ds.to_netcdf(save_dir+f'patch{n_files+1}.nc')
     counter += 1
