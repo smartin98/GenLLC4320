@@ -12,7 +12,7 @@ def str2bool(s):
 # User arguments
 # ----------------------------
 train = str2bool(sys.argv[1])
-n_new = 20000   # number of patches to add each run
+n_new = 85394  # 20000   # number of patches to add each run
 
 # ----------------------------
 # Paths and time slicing
@@ -66,7 +66,7 @@ vars_to_keep = [
 if os.path.exists(store_path):
     # appending
     mode = 'a'
-    ds_meta = xr.open_zarr(store_path, consolidated=True, decode_times=False)
+    ds_meta = xr.open_zarr(store_path)
     already = ds_meta.sizes.get('patch', 0)
     print(f"[INFO] Existing store found with {already} patches. Appending {n_new} more.")
     first_write = False
@@ -114,7 +114,7 @@ while counter < n_new:
             size=size, t_size=t_size,
             time_window=12
         )
-        if np.size(ds['Theta'].values[np.isnan(ds['Theta'].values)]) == 0:
+        if (np.size(ds['Theta'].values[np.isnan(ds['Theta'].values)]) == 0) and (np.size(ds['U_subinertial'].values[np.isnan(ds['U_subinertial'].values)]) == 0) and (np.size(ds['V_subinertial'].values[np.isnan(ds['V_subinertial'].values)]) == 0):
             checking = False
 
     # ds_coords = ds[['XC','YC','CS','SN','time','Depth','dxF','dyF','hFacC','i','j','rA']]
