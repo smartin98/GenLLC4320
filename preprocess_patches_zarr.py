@@ -18,10 +18,10 @@ n_new = 85394  # 20000   # number of patches to add each run
 # Paths and time slicing
 # ----------------------------
 if train:
-    store_path = 'input_data/train_agulhas.zarr'
+    store_path = 'input_data/train_agulhas_updated.zarr'
     time_sel   = dict(time=slice('2011-11-14', None))
 else:
-    store_path = 'input_data/val_agulhas.zarr'
+    store_path = 'input_data/val_agulhas_updated.zarr'
     time_sel   = dict(time=slice(None, '2011-11-14'))
 
 # ----------------------------
@@ -83,10 +83,10 @@ else:
 # If first write: define encoding
 # ----------------------------
 if first_write:
-    patch_chunk = 12  # how many patches per chunk
+    patch_chunk = 4  # how many patches per chunk
     # we assume each ds[var] has dims (time, y, x) = (t_size, size, size)
     encoding = {
-        var: {'chunks': (patch_chunk,t_size, size, size)}
+        var: {'chunks': (patch_chunk,int(t_size/12), size, size)}
         for var in vars_to_keep
     }
     encoding['patch_time'] = {'chunks': (patch_chunk,t_size)}
@@ -135,6 +135,8 @@ while counter < n_new:
         mode='w' if first_write else 'a',
         append_dim=None if first_write else 'patch',
         encoding = encoding,
+        consolidated = False,
+        zarr_version=2
     )
 
     # after first write, switch to append mode & drop encoding

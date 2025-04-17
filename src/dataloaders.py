@@ -47,7 +47,8 @@ class LLC_Diffusion(Dataset):
         else:
             t_start = 0
 
-        data = self.ds.isel(patch = idx, time = slice(t_start, t_start + self.t_size)).load()
+        with dask.config.set(scheduler='single-threaded'):
+            data = self.ds.isel(patch = idx, time = slice(t_start, t_start + self.t_size)).load()
 
         output = np.zeros((self.t_size, len(self.channels), self.size, self.size), dtype=np.float32)
 

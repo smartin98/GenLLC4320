@@ -5,6 +5,8 @@ sandbox.ipynb
 movie.py
 *.avi
 *.mp4
+*.log
+tensorboard/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

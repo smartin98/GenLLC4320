@@ -5,9 +5,8 @@ from src.dataloaders import *
 from hydra.utils import to_absolute_path
 from omegaconf import DictConfig, OmegaConf
 from torch.nn.parallel import DistributedDataParallel
-# from torch.utils.tensorboard import SummaryWriter
+from torch.utils.tensorboard import SummaryWriter
 from hydra.core.hydra_config import HydraConfig
-
 from physicsnemo import Module
 from physicsnemo.models.diffusion import SongUNet, EDMPrecond
 from physicsnemo.distributed import DistributedManager
@@ -23,6 +22,7 @@ from physicsnemo.launch.utils import (
 )
 import fsspec
 import fsspec.utils
+import copy
 
 from helpers.train_helpers import (
     set_seed,
@@ -79,16 +79,19 @@ def get_checkpoint_dir(base_dir: str, model_name: str) -> str:
 def main(cfg: DictConfig) -> None:
     seed = 0
 
-    prefetch = 8
-    workers = 2
+    prefetch = 4
+    workers = 8
+
+    ema_halflife_kimg=500
+    ema_rampup_ratio=0.05
 
     # Initialize distributed environment for training
     DistributedManager.initialize()
     dist = DistributedManager()
 
     # Initialize loggers
-    # if dist.rank == 0:
-    #     writer = SummaryWriter(log_dir="tensorboard")
+    if dist.rank == 0:
+        writer = SummaryWriter(log_dir="outputs/tensorboard/"+cfg.job.name)
     logger = PythonLogger("main")  # General python logger
     logger0 = RankZeroLoggingWrapper(logger, dist)  # Rank 0 logger
 
@@ -126,22 +129,35 @@ def main(cfg: DictConfig) -> None:
     with open('agulhas_normalisations.json', 'r') as file:
         normalisations = json.load(file)
 
-    dataset_train = LLC_Diffusion('input_data/train_agulhas.zarr',
-                            channels = ['Eta_subinertial', 'Eta_superinertial', 'Theta', 'Salt','U_subinertial','V_subinertial','oceTAUX','oceTAUY'],
+    dataset_train = LLC_Diffusion('input_data/train_agulhas_fixed.zarr',
+                            channels = ['Eta_subinertial', 'Eta_superinertial', 'Theta', 'Salt','U_subinertial','V_subinertial'],
                             normalisations = normalisations, 
                           )
 
-    dataset_val = LLC_Diffusion('input_data/val_agulhas.zarr',
-                            channels = ['Eta_subinertial', 'Eta_superinertial', 'Theta', 'Salt','U_subinertial','V_subinertial','oceTAUX','oceTAUY'],
+    dataset_val = LLC_Diffusion('input_data/val_agulhas_fixed.zarr',
+                            channels = ['Eta_subinertial', 'Eta_superinertial', 'Theta', 'Salt','U_subinertial','V_subinertial'],
                             normalisations = normalisations, 
                           )
 
     def worker_init_fn(worker_id):
-        from dask.distributed import Client
-        client = Client(processes=False)  # Disable Dask multi-processing to not interfere with Pytorch.
+        import os
+        # Set all threading libraries to use 1 thread
+        os.environ['OMP_NUM_THREADS'] = '1'
+        os.environ['MKL_NUM_THREADS'] = '1'
+        os.environ['OPENBLAS_NUM_THREADS'] = '1'
+        os.environ['VECLIB_MAXIMUM_THREADS'] = '1'
+        os.environ['NUMEXPR_NUM_THREADS'] = '1'
+        
+        # Configure Dask
+        import dask
+        dask.config.set(scheduler='single-threaded')
+        
+        # Configure xarray/zarr to minimize threading
+        import xarray as xr
+        xr.set_options(use_bottleneck=False)  # Disable bottleneck which uses threading
 
     train_sampler = InfiniteSampler(
-        dataset=dataset_train, rank=dist.rank, num_replicas=dist.world_size, seed=seed
+        dataset=dataset_train, rank=dist.rank, num_replicas=dist.world_size, seed=seed, shuffle = False
     )
 
     train_iterator = iter(
@@ -149,15 +165,16 @@ def main(cfg: DictConfig) -> None:
             dataset=dataset_train,
             sampler=train_sampler,
             batch_size=cfg.training.hp.batch_size_per_gpu,
-            # worker_init_fn=worker_init_fn,
+            worker_init_fn=worker_init_fn,
             prefetch_factor = prefetch,
             num_workers = workers,
+            persistent_workers = True,
             pin_memory = True,
         )
     )
 
     val_sampler = InfiniteSampler(
-        dataset=dataset_val, rank=dist.rank, num_replicas=dist.world_size, seed=seed
+        dataset=dataset_val, rank=dist.rank, num_replicas=dist.world_size, seed=seed, shuffle = False
     )
 
     val_iterator = iter(
@@ -165,12 +182,18 @@ def main(cfg: DictConfig) -> None:
             dataset=dataset_val,
             sampler=val_sampler,
             batch_size=cfg.training.hp.batch_size_per_gpu,
-            # worker_init_fn=worker_init_fn,
-            prefetch_factor = prefetch,
-            num_workers = workers,
+            worker_init_fn=worker_init_fn,
+            prefetch_factor = 2,
+            num_workers = 1,
+            persistent_workers = True,
             pin_memory = True,
         )
     )
+
+    # initialize iterator workers...
+    _ = next(train_iterator)
+    _ = next(val_iterator)
+    
     
 
 
@@ -226,6 +249,9 @@ def main(cfg: DictConfig) -> None:
     if dist.rank == 0:
         logger0.info(f"Using {num_accumulation_rounds} gradient accumulation rounds")
 
+    if dist.rank == 0:
+        ema = copy.deepcopy(model).eval().requires_grad_(False)
+
     ## Resume training from previous checkpoints if exists
     if dist.world_size > 1:
         torch.distributed.barrier()
@@ -236,8 +262,16 @@ def main(cfg: DictConfig) -> None:
             optimizer=optimizer,
             device=dist.device,
         )
+        cur_nimg = load_checkpoint(
+            path=checkpoint_dir + '_ema',
+            models=ema,
+            optimizer=optimizer,
+            device=dist.device,
+        )
     except:
         cur_nimg = 0
+
+    
 
     ############################################################################
     #                            MAIN TRAINING LOOP                            #
@@ -267,7 +301,7 @@ def main(cfg: DictConfig) -> None:
             
             with torch.autocast("cuda", dtype=amp_dtype, enabled=enable_amp):
                 loss = loss_fn(**loss_fn_kwargs)
-            loss = loss.sum() / batch_size_per_gpu
+            loss = loss.sum() / (batch_size_per_gpu * len(dataset_train.channels) * dataset_train.size ** 2)
             loss_accum += loss / num_accumulation_rounds
             loss.backward()
 
@@ -283,11 +317,11 @@ def main(cfg: DictConfig) -> None:
         ) / n_average_loss_running_mean
         n_average_loss_running_mean += 1
 
-        # if dist.rank == 0:
-        #     writer.add_scalar("training_loss", average_loss, cur_nimg)
-        #     writer.add_scalar(
-        #         "training_loss_running_mean", average_loss_running_mean, cur_nimg
-        #     )
+        if dist.rank == 0:
+            writer.add_scalar("training_loss", average_loss, cur_nimg)
+            writer.add_scalar(
+                "training_loss_running_mean", average_loss_running_mean, cur_nimg
+            )
 
 
         ptt = is_time_for_periodic_task(
@@ -317,6 +351,18 @@ def main(cfg: DictConfig) -> None:
             model, grad_clip_threshold=cfg.training.hp.grad_clip_threshold
         )
         optimizer.step()
+
+        if dist.rank == 0:
+
+            # Update EMA.
+            ema_halflife_nimg = ema_halflife_kimg * 1000
+            if ema_rampup_ratio is not None:
+                ema_halflife_nimg = min(ema_halflife_nimg, cur_nimg * ema_rampup_ratio)
+            ema_beta = 0.5 ** (cfg.training.hp.total_batch_size / max(ema_halflife_nimg, 1e-8))
+            for p_ema, p_net in zip(ema.parameters(), model.parameters()):
+                p_ema.copy_(p_net.detach().lerp(p_ema, ema_beta))
+
+            
 
         cur_nimg += cfg.training.hp.total_batch_size
         done = cur_nimg >= cfg.training.hp.training_duration
@@ -364,10 +410,10 @@ def main(cfg: DictConfig) -> None:
                             valid_loss_sum, op=torch.distributed.ReduceOp.SUM
                         )
                     average_valid_loss = valid_loss_sum / dist.world_size
-                    # if dist.rank == 0:
-                    #     writer.add_scalar(
-                    #         "validation_loss", average_valid_loss, cur_nimg
-                    #     )
+                    if dist.rank == 0:
+                        writer.add_scalar(
+                            "validation_loss", average_valid_loss, cur_nimg
+                        )
 
         if is_time_for_periodic_task(
             cur_nimg,
@@ -420,13 +466,20 @@ def main(cfg: DictConfig) -> None:
                 epoch=cur_nimg,
             )
 
-            # Retain only the recent n checkpoints, if desired
-            if cfg.training.io.save_n_recent_checkpoints > 0:
-                for suffix in [".mdlus", ".pt"]:
-                    ckpts = checkpoint_list(checkpoint_dir, suffix=suffix)
-                    while len(ckpts) > cfg.training.io.save_n_recent_checkpoints:
-                        os.remove(os.path.join(checkpoint_dir, ckpts[0]))
-                        ckpts = ckpts[1:]
+            save_checkpoint(
+                path=checkpoint_dir + '_ema',
+                models=ema,
+                optimizer=optimizer,
+                epoch=cur_nimg,
+            )
+
+            # # Retain only the recent n checkpoints, if desired
+            # if cfg.training.io.save_n_recent_checkpoints > 0:
+            #     for suffix in [".mdlus", ".pt"]:
+            #         ckpts = checkpoint_list(checkpoint_dir, suffix=suffix)
+            #         while len(ckpts) > cfg.training.io.save_n_recent_checkpoints:
+            #             os.remove(os.path.join(checkpoint_dir, ckpts[0]))
+            #             ckpts = ckpts[1:]
 
     # Done.
     logger0.info("Training Completed.")
