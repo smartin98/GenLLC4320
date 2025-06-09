@@ -12,7 +12,7 @@ def str2bool(s):
 # User arguments
 # ----------------------------
 train = str2bool(sys.argv[1])
-n_new = 85394  # 20000   # number of patches to add each run
+n_new = 100000  # 20000   # number of patches to add each run
 
 # ----------------------------
 # Paths and time slicing
@@ -29,6 +29,8 @@ else:
 # ----------------------------
 ds_surf = xr.open_zarr('input_data/agulhas_llc_ssh_sst_sss_taux_tauy.zarr').sel(**time_sel)
 ds_uv   = xr.open_zarr('input_data/agulhas_llc_uv15m.zarr').sel(**time_sel)
+ds_fluxes   = xr.open_zarr('input_data/agulhas_llc_fluxes.zarr').sel(**time_sel)
+ds_SI   = xr.open_zarr('input_data/agulhas_llc_SIarea.zarr').sel(**time_sel)
 
 # ----------------------------
 # Precompute filter parameters
@@ -58,6 +60,8 @@ vars_to_keep = [
     'V_subinertial',
     'oceTAUX',
     'oceTAUY',
+    'oceQsw',
+    'oceFWflx',
 ]
 
 # ----------------------------
@@ -92,6 +96,7 @@ if first_write:
     encoding['patch_time'] = {'chunks': (patch_chunk,t_size)}
     encoding['patch_i'] = {'chunks': (patch_chunk,size)}
     encoding['patch_j'] = {'chunks': (patch_chunk,size)}
+    encoding['super_inertial_phase'] = {'chunks': (patch_chunk,t_size)}
 else:
     encoding = None  # inherited from existing store
 
@@ -108,14 +113,15 @@ while counter < n_new:
         t0 = np.random.randint(t_size, ds_surf.sizes['time'] - 2*t_size)
     
         # preprocess patch → Dataset with dims (time, y, x)
-        ds = preprocess_patch(
+        ds, phases = preprocess_patch(
             t0, i, j, fftw_filter,
-            ds_surf, ds_uv,
+            ds_surf, ds_uv, ds_fluxes, ds_SI,
             size=size, t_size=t_size,
             time_window=12
         )
-        if (np.size(ds['Theta'].values[np.isnan(ds['Theta'].values)]) == 0) and (np.size(ds['U_subinertial'].values[np.isnan(ds['U_subinertial'].values)]) == 0) and (np.size(ds['V_subinertial'].values[np.isnan(ds['V_subinertial'].values)]) == 0):
-            checking = False
+        if (np.size(ds['Theta'].values[np.isnan(ds['Theta'].values)]) == 0) and (np.size(ds['U_subinertial'].values[np.isnan(ds['U_subinertial'].values)]) == 0) and (np.size(ds['V_subinertial'].values[np.isnan(ds['V_subinertial'].values)]) == 0): # avoid training on any examples with missing pixels (e.g. land)
+            if float(np.nansum(ds['SIarea'].values)) == 0: # avoid training on any examples with sea ice present
+                checking = False
 
     # ds_coords = ds[['XC','YC','CS','SN','time','Depth','dxF','dyF','hFacC','i','j','rA']]
     # select variables & clear their attrs
@@ -124,6 +130,7 @@ while counter < n_new:
         ds[v].attrs.clear()
 
     ds['patch_time'] = ('time', ds['time'].values)
+    ds['super_inertial_phase'] = ('time', phases)
     ds['patch_i'] = ('i', ds['i'].values)
     ds['patch_j'] = ('j', ds['j'].values)
 

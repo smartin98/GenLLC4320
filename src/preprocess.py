@@ -86,12 +86,20 @@ def detrend_plane_batch(Z):
 
     return (Z_flat - plane).reshape(nsamples, ny, nx)
 
-def preprocess_patch(t,i,j,fftw_filter,ds_surf,ds_uv, size = 256, t_size = 5*24, time_window = 12):
+def preprocess_patch(t,i,j,fftw_filter,ds_surf,ds_uv, ds_fluxes, ds_SI, size = 256, t_size = 5*24, time_window = 12):
     ds_plot = ds_surf.isel(k=0,
                            i=slice(i,i+size),
                            j=slice(j,j+size),
                            i_g=slice(i,i+size),
                            j_g=slice(j,j+size),
+                           time=slice(t-t_size,t+2*t_size)
+                          ).load()
+    ds_plot_fluxes = ds_fluxes.isel(i=slice(i,i+size),
+                           j=slice(j,j+size),
+                           time=slice(t-t_size,t+2*t_size)
+                          ).load()
+    ds_plot_SI = ds_SI.isel(i=slice(i,i+size),
+                           j=slice(j,j+size),
                            time=slice(t-t_size,t+2*t_size)
                           ).load()
     ds_plot_uv = ds_uv.isel(k=0,
@@ -124,11 +132,19 @@ def preprocess_patch(t,i,j,fftw_filter,ds_surf,ds_uv, size = 256, t_size = 5*24,
     ds_plot['V'] = (ds_plot['Eta'].dims, ds_plot_uv['V'].values)
     ds_plot['oceTAUX'] = (ds_plot['Eta'].dims, ds_plot['oceTAUX'].values)
     ds_plot['oceTAUY'] = (ds_plot['Eta'].dims, ds_plot['oceTAUY'].values)
+    ds_plot['oceQsw'] = (ds_plot['Eta'].dims, ds_plot_fluxes['oceQsw'].values)
+    ds_plot['oceFWflx'] = (ds_plot['Eta'].dims, ds_plot_fluxes['oceFWflx'].values)
+    ds_plot['SIarea'] = (ds_plot['Eta'].dims, ds_plot_SI['SIarea'].values)
+    
 
     ds_plot = ds_plot.isel(time=slice(t_size,-t_size)) # trim extra time padding added to avoid FFT artifacts
     ds_plot_coarse = ds_plot.coarsen({'time':time_window}).mean().drop_vars(['i_g','j_g']).drop_dims(['i_g', 'j_g'])#.reset_coords(drop = True)
 
-    for t in range(ds_plot_coarse['time'].shape[0]):
-        ds_plot_coarse['Eta'][t,] = ds_plot['Eta'].isel(time=t*time_window + np.random.randint(time_window)) #pick random time step to save unbalanced SSH field
+    phases = np.zeros(ds_plot_coarse['time'].shape[0])
 
-    return ds_plot_coarse
+    for t in range(ds_plot_coarse['time'].shape[0]):
+        t_phase = np.random.randint(time_window)
+        phases[t] = t_phase
+        ds_plot_coarse['Eta'][t,] = ds_plot['Eta'].isel(time=t*time_window + t_phase) #pick random time step to save unbalanced SSH field
+
+    return ds_plot_coarse, phases

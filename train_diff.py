@@ -1,6 +1,8 @@
 import os, time, psutil, hydra, torch, json
 
 from src.dataloaders import *
+#import torch.multiprocessing as mp
+#mp.set_start_method("spawn", force=True)
 
 from hydra.utils import to_absolute_path
 from omegaconf import DictConfig, OmegaConf
@@ -79,8 +81,8 @@ def get_checkpoint_dir(base_dir: str, model_name: str) -> str:
 def main(cfg: DictConfig) -> None:
     seed = 0
 
-    prefetch = 4
-    workers = 8
+    prefetch = 6
+    workers = 10
 
     ema_halflife_kimg=500
     ema_rampup_ratio=0.05
@@ -184,7 +186,7 @@ def main(cfg: DictConfig) -> None:
             batch_size=cfg.training.hp.batch_size_per_gpu,
             worker_init_fn=worker_init_fn,
             prefetch_factor = 2,
-            num_workers = 1,
+            num_workers = 4,
             persistent_workers = True,
             pin_memory = True,
         )
@@ -204,13 +206,16 @@ def main(cfg: DictConfig) -> None:
         "use_fp16": fp16,
         # "checkpoint_level": songunet_checkpoint_level,
         "num_blocks": 2,
-        "model_channels": 64,
-        "attn_resolutions": [32,],
+        "model_channels": 128,
+        "attn_resolutions": [32,16,],
+        "channel_mult": [1,2,2,2,2],
     }
     # if hasattr(cfg.model, "model_args"):  # override defaults from config file
     #     model_args.update(OmegaConf.to_container(cfg.model.model_args))
     
     model = EDMPrecond(
+        sigma_min = 0.002, # following Karras et al. to prevent instability at zero noise level.
+        sigma_max = 80,
         **model_args,
     )
 
@@ -343,7 +348,7 @@ def main(cfg: DictConfig) -> None:
             if lr_rampup > 0:
                 g["lr"] = cfg.training.hp.lr * min(cur_nimg / lr_rampup, 1)
             if cur_nimg >= lr_rampup:
-                g["lr"] *= cfg.training.hp.lr_decay ** ((cur_nimg - lr_rampup) // 5e6)
+                g["lr"] *= cfg.training.hp.lr_decay ** ((cur_nimg - lr_rampup) // 1e6)
             current_lr = g["lr"]
             # if dist.rank == 0:
             #     writer.add_scalar("learning_rate", current_lr, cur_nimg)
@@ -377,6 +382,7 @@ def main(cfg: DictConfig) -> None:
                 cfg.training.hp.total_batch_size,
                 dist.rank,
             ):
+ #               logger0.info("starting validation")
                 with torch.no_grad():
                     for _ in range(cfg.training.io.validation_steps):
                         img_clean_valid = next(
@@ -396,7 +402,7 @@ def main(cfg: DictConfig) -> None:
                         
                         loss_valid = loss_fn(**loss_valid_kwargs)
                         loss_valid = (
-                            (loss_valid.sum() / batch_size_per_gpu).cpu().item()
+                            (loss_valid.sum() / (batch_size_per_gpu * len(dataset_train.channels) * dataset_train.size ** 2)).cpu().item()
                         )
                         valid_loss_accum += (
                             loss_valid / cfg.training.io.validation_steps
@@ -404,16 +410,21 @@ def main(cfg: DictConfig) -> None:
                     valid_loss_sum = torch.tensor(
                         [valid_loss_accum], device=dist.device
                     )
+ #                   logger0.info("about to do validation all reduce")
                     if dist.world_size > 1:
                         torch.distributed.barrier()
                         torch.distributed.all_reduce(
                             valid_loss_sum, op=torch.distributed.ReduceOp.SUM
                         )
+ #                   logger0.info("finished validation all reduce")
                     average_valid_loss = valid_loss_sum / dist.world_size
                     if dist.rank == 0:
                         writer.add_scalar(
                             "validation_loss", average_valid_loss, cur_nimg
                         )
+
+        if dist.world_size > 1:
+            torch.distributed.barrier()
 
         if is_time_for_periodic_task(
             cur_nimg,
@@ -447,10 +458,12 @@ def main(cfg: DictConfig) -> None:
             logger0.info(" ".join(fields))
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
-
+#        logger0.info("doing torch dist barrier...")
         # Save checkpoints
         if dist.world_size > 1:
             torch.distributed.barrier()
+
+#        logger0.info("finished torch dist barrier...")
         if is_time_for_periodic_task(
             cur_nimg,
             cfg.training.io.save_checkpoint_freq,
@@ -459,12 +472,14 @@ def main(cfg: DictConfig) -> None:
             dist.rank,
             rank_0_only=True,
         ):
+#            logger0.info(f"saving checkpoint on rank {dist.rank}")
             save_checkpoint(
                 path=checkpoint_dir,
                 models=model,
                 optimizer=optimizer,
                 epoch=cur_nimg,
             )
+#            logger0.info("saving EMA checkpoint on rank {dist.rank}")
 
             save_checkpoint(
                 path=checkpoint_dir + '_ema',
@@ -480,6 +495,10 @@ def main(cfg: DictConfig) -> None:
             #         while len(ckpts) > cfg.training.io.save_n_recent_checkpoints:
             #             os.remove(os.path.join(checkpoint_dir, ckpts[0]))
             #             ckpts = ckpts[1:]
+#        logger0.info("doing another torch dist barrier")
+        if dist.world_size > 1:
+            torch.distributed.barrier()
+#        logger0.info("continuing to next step")
 
     # Done.
     logger0.info("Training Completed.")

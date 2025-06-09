@@ -10,6 +10,7 @@ base_normalisations = {'Eta_subinertial': {'mean':0,'std':1},
                   'V_subinertial': {'mean':0,'std':1},
                   'oceTAUX': {'mean':0,'std':1},
                   'oceTAUY': {'mean':0,'std':1},
+                  'oceQsw': {'mean':0,'std':1},
 }
 
 channels = ['Eta_subinertial', 
@@ -20,14 +21,15 @@ channels = ['Eta_subinertial',
             'V_subinertial',
             'oceTAUX',
             'oceTAUY',
+            'oceQsw',
            ]
 
-dataset = LLC_Diffusion('input_data/train_agulhas.zarr',
+dataset = LLC_Diffusion('input_data/train_agulhas_updated.zarr',
                         channels = channels,
                         normalisations = base_normalisations, 
                        )
 
-n_samples = 10000 # number of samples to calculate norm stats over
+n_samples = 1000 # number of samples to calculate norm stats over
 
 
 n_channels = len(channels)  # adjust based on your data
@@ -39,8 +41,11 @@ for i in range(n_samples):
     img = dataset.__getitem__(i)
     img = img.numpy()
 
+#    print(i)
+
     for c in range(n_channels):
-        x = img[:,c].flatten()
+ #       print(img[c].shape)
+        x = img[c,].flatten()
         n = x.size
 
         # Update per-channel stats
@@ -54,9 +59,9 @@ global_mean = [m for m in mean]
 global_std = [np.sqrt(m2 / (n - 1)) for m2, n in zip(M2, n_pixels_total)]
 
 normalisations = {
-    name: {'mean': mean, 'std': std}
+    name: {'mean': float(mean), 'std': float(std)}
     for name, mean, std in zip(channels, global_mean, global_std)
 }
 
-with open('agulhas_normalisations.json', 'w') as f:
+with open('agulhas_normalisations_updated.json', 'w') as f:
     json.dump(normalisations, f, indent=2)
