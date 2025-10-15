@@ -214,17 +214,17 @@ def main(cfg: DictConfig) -> None:
             "use_fp16": fp16,
             # "checkpoint_level": songunet_checkpoint_level,
             "num_blocks": 2,
-            "model_channels": 64,
-            "attn_resolutions": [32,16,],
-            "temporal_attn_resolutions": [64,32,16,],
-            "channel_mult": [1,1,2,3,4],
+            "model_channels": 96,
+            "attn_resolutions": [32,],
+            "temporal_attn_resolutions": [64,32,],
+            "channel_mult": [1,2,3,4],
             "time_length": dataset_train.t_size,
             "label_dim": len(dataset_train.condition_channels),
         }
     # if hasattr(cfg.model, "model_args"):  # override defaults from config file
     #     model_args.update(OmegaConf.to_container(cfg.model.model_args))
     
-    model = EDMVideoPrecondLogUniform(
+    model = EDMVideoPrecond(
         sigma_min = 0.002, # following Karras et al. to prevent instability at zero noise level.
         sigma_max = 80,
         **model_args,

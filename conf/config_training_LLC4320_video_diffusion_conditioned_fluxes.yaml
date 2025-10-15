@@ -25,7 +25,7 @@ hydra:
 
 # Training parameters
 job: 
-   name: agulhas_llc4320_video_diffusion_conditioned_fluxes_9step_b96_sigma_loguniform2e-3-800
+   name: agulhas_llc4320_video_diffusion_conditioned_fluxes_9step_shallow_wide_sigma_loguniform2e-3-800
 training:
     perf:
         fp_optimizations: amp-bf16
@@ -38,7 +38,7 @@ training:
     hp:
         training_duration: 10000000
         # Training duration based on the number of processed samples
-        total_batch_size: 96
+        total_batch_size: 48
         # Total batch size
         batch_size_per_gpu: "auto"
         # Batch size per GPU. Set to "auto" to automatically determine the batch

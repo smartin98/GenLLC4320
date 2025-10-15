@@ -4,6 +4,9 @@ from typing import List, Dict, Any
 import numpy as np
 import torch
 from torch.nn.functional import silu
+import math
+
+from src.embedding import LocalPatchPositionalEncoding, CalendarEmbedding
 
 from physicsnemo.models.diffusion import (
     Conv2d,
@@ -512,7 +515,11 @@ class DhariwalUNetVideo(Module):
         temporal_attn_resolutions: List[int] = [32, 16, 8],
         dropout: float = 0.10,
         label_dropout: float = 0.0,
-        time_length = 1
+        time_length = 1,
+        add_positional_encoding = False,
+        pos_enc_freq_bands = 6,
+        add_calendar_embedding = False,
+        calendar_embed_channels = 6, # final calendar embed channels will be 4x this value!
     ):
         super().__init__(meta=MetaData())
         self.label_dropout = label_dropout
@@ -534,6 +541,26 @@ class DhariwalUNetVideo(Module):
 
         # Mapping.
         self.map_noise = PositionalEmbedding(num_channels=model_channels)
+
+        c_in_first_block = in_channels
+
+
+        if add_positional_encoding:
+            self.position_encoding = LocalPatchPositionalEncoding(num_bands = pos_enc_freq_bands)(
+                H = img_resolution, 
+                W = img_resolution
+            )
+            c_in_first_block += pos_enc_freq_bands * 4 + 2
+        else:
+            self.position_encoding = None
+
+        if add_calendar_embedding:
+            self.calendar_embedding = CalendarEmbedding(embed_channels = calendar_embed_channels)
+            c_in_first_block += calendar_embed_channels * 4
+        else:
+            self.calendar_embedding = None
+            
+        
         self.map_augment = (
             Linear(
                 in_features=augment_dim,
@@ -570,7 +597,7 @@ class DhariwalUNetVideo(Module):
         for level, mult in enumerate(channel_mult):
             res = img_resolution >> level
             if level == 0:
-                cin = cout
+                cin = c_in_first_block
                 cout = model_channels * mult
                 self.enc[f"{res}x{res}_conv"] = Conv2dVideo(
                     in_channels=cin, out_channels=cout, kernel=3, **init
@@ -621,9 +648,14 @@ class DhariwalUNetVideo(Module):
             in_channels=cout, out_channels=out_channels, kernel=3, **init_zero
         )
 
-    def forward(self, x, noise_labels, class_labels, augment_labels=None):
+    def forward(self, x, noise_labels, class_labels, day_of_year, second_of_day, lon, augment_labels=None):
         
         # Mapping.
+
+        if self.position_encoding is not None:
+            if self.position_encoding.device != x.device:
+                self.position_encoding = self.position_encoding.to(x.device)
+                
 
         B, T, _, _, _ = x.shape
         noise_labels = noise_labels.flatten(0, 1) # fold time into batches for embedding
@@ -648,8 +680,18 @@ class DhariwalUNetVideo(Module):
 
         emb = emb.unflatten(0, (B, T)) # unfold time from batch dim
 
+        
+
         # Encoder.
         skips = []
+
+        if self.position_encoding is not None:
+            x = torch.cat([x, self.position_encoding.unsqueeze(0).unsqueeze(0).expand(B, T, -1, -1, -1)], dim=2)
+
+        if self.calendar_embedding is not None:
+            cal_emb = self.calendar_embedding(day_of_year, second_of_day, lon)
+            x = torch.cat([x, cal_emb], dim = 2)
+
         for block in self.enc.values():
             x = block(x, emb) if isinstance(block, UNetBlockVideo) else block(x)
             skips.append(x)

@@ -25,7 +25,7 @@ hydra:
 
 # Training parameters
 job: 
-   name: agulhas_llc4320_nowinds_16x16_128latent_nosuper_fixnorm_small_bs_sst_only
+   name: agulhas_llc4320_single_t_step_video_hyperparams_low_lr
 training:
     perf:
         fp_optimizations: amp-bf16
@@ -44,7 +44,7 @@ training:
         # Batch size per GPU. Set to "auto" to automatically determine the batch
         # size based on the number of GPUs.
 
-        lr: 0.0002
+        lr: 0.0001
         # Learning rate
         lr_rampup: 100000
         # Rampup for learning rate, in number of samples

@@ -1,6 +1,7 @@
 import os, time, psutil, hydra, torch, json
 
 from src.dataloaders import *
+from src.losses import *
 #import torch.multiprocessing as mp
 #mp.set_start_method("spawn", force=True)
 
@@ -131,15 +132,15 @@ def main(cfg: DictConfig) -> None:
         normalisations = json.load(file)
 
     dataset_train = LLC_Diffusion('input_data/train_agulhas_updated.zarr',
-                            channels = ['Eta_subinertial', 'Salt', 'U_subinertial', 'V_subinertial'],
+                            channels = ['Eta_subinertial', 'Theta', 'Salt', 'U_subinertial', 'V_subinertial'],
                             normalisations = normalisations,
-                            t_size = 9,
+                            t_size = 1,
                           )
 
     dataset_val = LLC_Diffusion('input_data/val_agulhas_updated.zarr',
-                            channels = ['Eta_subinertial', 'Salt', 'U_subinertial', 'V_subinertial'],
+                            channels = ['Eta_subinertial', 'Theta', 'Salt', 'U_subinertial', 'V_subinertial'],
                             normalisations = normalisations,
-                            t_size = 9,
+                            t_size = 1,
                           )
 
     def worker_init_fn(worker_id):
@@ -207,9 +208,9 @@ def main(cfg: DictConfig) -> None:
         "use_fp16": fp16,
         # "checkpoint_level": songunet_checkpoint_level,
         "num_blocks": 2,
-        "model_channels": 128,
-        "attn_resolutions": [32,16,],
-        "channel_mult": [1,2,2,2,2],
+        "model_channels": 64, #128
+        "attn_resolutions": [32,16,], # [32,16]
+        "channel_mult": [1,1,2,3,4], # [1,2,2,2,2]
     }
     # if hasattr(cfg.model, "model_args"):  # override defaults from config file
     #     model_args.update(OmegaConf.to_container(cfg.model.model_args))
@@ -233,7 +234,7 @@ def main(cfg: DictConfig) -> None:
         )
 
     # Instantiate the loss function
-    loss_fn = EDMLoss()
+    loss_fn = EDMLossLogUniform(sigma_min = 0.002, sigma_max = 800)
     
 
     # Instantiate the optimizer
