@@ -89,6 +89,9 @@ def main(cfg: DictConfig) -> None:
     ema_halflife_kimg=500
     ema_rampup_ratio=0.05
 
+    sigma_min = 1e-3
+    sigma_max = 300
+
     # Initialize distributed environment for training
     DistributedManager.initialize()
     dist = DistributedManager()
@@ -137,16 +140,18 @@ def main(cfg: DictConfig) -> None:
                             channels = ['Eta_subinertial','Theta','Salt','U_subinertial','V_subinertial'],
                             condition_channels = ['oceTAUX', 'oceTAUY', 'oceQsw'],
                             normalisations = normalisations,
-                            t_size = 9,
+                            t_size = 5,
                             video_diffusion = True,
+                            size = 128,
                           )
 
     dataset_val = LLC_Diffusion_Conditioning('input_data/val_agulhas_updated.zarr',
                             channels = ['Eta_subinertial','Theta','Salt','U_subinertial','V_subinertial'],
                             condition_channels = ['oceTAUX', 'oceTAUY', 'oceQsw'],
                             normalisations = normalisations,
-                            t_size = 9,
+                            t_size = 5,
                             video_diffusion = True,
+                            size = 128,
                           )
 
     def worker_init_fn(worker_id):
@@ -213,20 +218,22 @@ def main(cfg: DictConfig) -> None:
             "img_resolution": dataset_train.size,
             "use_fp16": fp16,
             # "checkpoint_level": songunet_checkpoint_level,
-            "num_blocks": 2,
-            "model_channels": 96,
-            "attn_resolutions": [32,],
-            "temporal_attn_resolutions": [64,32,],
+            "num_blocks": 4,
+            "model_channels": 128,
+            "attn_resolutions": [32,16],
+            "temporal_attn_resolutions": [64,32,16],
             "channel_mult": [1,2,3,4],
             "time_length": dataset_train.t_size,
             "label_dim": len(dataset_train.condition_channels),
+            "add_positional_encoding": False,
+            "add_calendar_embedding": True,
         }
     # if hasattr(cfg.model, "model_args"):  # override defaults from config file
     #     model_args.update(OmegaConf.to_container(cfg.model.model_args))
     
     model = EDMVideoPrecond(
-        sigma_min = 0.002, # following Karras et al. to prevent instability at zero noise level.
-        sigma_max = 80,
+        sigma_min = sigma_min, # following Karras et al. to prevent instability at zero noise level.
+        sigma_max = sigma_max,
         **model_args,
     )
 
@@ -243,7 +250,7 @@ def main(cfg: DictConfig) -> None:
         )
 
     # Instantiate the loss function
-    loss_fn = EDMVideoLossLogUniform(sigma_min = 0.002, sigma_max = 800)
+    loss_fn = EDMVideoLossLogUniform(sigma_min = sigma_min, sigma_max = sigma_max)
     
 
     # Instantiate the optimizer
@@ -307,13 +314,16 @@ def main(cfg: DictConfig) -> None:
         optimizer.zero_grad(set_to_none=True)
         loss_accum = 0
         for _ in range(num_accumulation_rounds):
-            img_clean, labels = next(train_iterator)
-            img_clean, labels = img_clean.to(dist.device).to(torch.float32).contiguous(), labels.to(dist.device).to(torch.float32).contiguous() 
+            img_clean, labels, doy, sod, lon = next(train_iterator)
+            img_clean, labels, doy, sod, lon = img_clean.to(dist.device).to(torch.float32).contiguous(), labels.to(dist.device).to(torch.float32).contiguous(), doy.to(dist.device).to(torch.float32).contiguous(), sod.to(dist.device).to(torch.float32).contiguous(), lon.to(dist.device).to(torch.float32).contiguous(),
 
             loss_fn_kwargs = {
                 "net": model,
                 "images": img_clean,
                 "labels": labels,
+                "day_of_year": doy,
+                "second_of_day": sod,
+                "lon": lon,
             }
 
             with torch.autocast("cuda", dtype=amp_dtype, enabled=enable_amp):
@@ -404,9 +414,9 @@ def main(cfg: DictConfig) -> None:
             valid_loss_accum = 0.0
             with torch.no_grad():
                 for _ in range(cfg.training.io.validation_steps):
-                    img, label = next(val_iterator)
-                    img, label = img.to(dist.device).to(torch.float32).contiguous(), label.to(dist.device).to(torch.float32).contiguous()
-                    loss_valid = loss_fn(net=model, images=img, labels=label)
+                    img, label, doy, sod, lon = next(val_iterator)
+                    img, label, doy, sod, lon = img.to(dist.device).to(torch.float32).contiguous(), label.to(dist.device).to(torch.float32).contiguous(), doy.to(dist.device).to(torch.float32).contiguous(), sod.to(dist.device).to(torch.float32).contiguous(), lon.to(dist.device).to(torch.float32).contiguous()
+                    loss_valid = loss_fn(net=model, images=img, day_of_year=doy, second_of_day=sod, lon=lon, labels=label)
 
 
                     loss_valid = (

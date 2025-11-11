@@ -32,7 +32,7 @@ class EDMVideoLoss:
         self.P_std = P_std
         self.sigma_data = sigma_data
 
-    def __call__(self, net, images, condition=None, labels=None, augment_pipe=None):
+    def __call__(self, net, images, day_of_year, second_of_day, lon, condition=None, labels=None, augment_pipe=None):
         """
         Calculate and return the loss corresponding to the EDM formulation.
 
@@ -74,12 +74,14 @@ class EDMVideoLoss:
             D_yn = net(
                 y + n,
                 sigma,
+                day_of_year = day_of_year,
+                second_of_day = second_of_day,
                 condition=condition,
                 class_labels=labels,
                 augment_labels=augment_labels,
             )
         else:
-            D_yn = net(y + n, sigma, class_labels = labels, augment_labels=augment_labels)
+            D_yn = net(y + n, sigma, day_of_year = day_of_year, second_of_day = second_of_day, lon=lon, class_labels = labels, augment_labels=augment_labels)
         loss = weight * ((D_yn - y) ** 2)
         return loss
 
@@ -118,7 +120,7 @@ class EDMVideoLossLogUniform:
         us = torch.log(sigma_min) + u * (torch.log(sigma_max) - torch.log(sigma_min))
         return torch.exp(us)
 
-    def __call__(self, net, images, condition=None, labels=None, augment_pipe=None):
+    def __call__(self, net, images, day_of_year, second_of_day, lon, condition=None, labels=None, augment_pipe=None):
         """
         Calculate and return the loss corresponding to the EDM formulation.
 
@@ -161,12 +163,15 @@ class EDMVideoLossLogUniform:
             D_yn = net(
                 y + n,
                 sigma,
+                day_of_year = day_of_year,
+                second_of_day = second_of_day,
+                lon=lon,
                 condition=condition,
                 class_labels=labels,
                 augment_labels=augment_labels,
             )
         else:
-            D_yn = net(y + n, sigma, class_labels = labels, augment_labels=augment_labels)
+            D_yn = net(y + n, sigma, day_of_year = day_of_year, second_of_day = second_of_day, lon=lon, class_labels = labels, augment_labels=augment_labels)
         loss = weight * ((D_yn - y) ** 2)
         return loss
 

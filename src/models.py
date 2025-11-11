@@ -360,7 +360,7 @@ class UNetBlockVideo(torch.nn.Module):
         self.affine = Linear(
             in_features=emb_channels,
             out_features=out_channels * (2 if adaptive_scale else 1),
-            **init,
+            **init_zero, # changed to zero init Oct 21 '25
         )
         self.norm1 = GroupNorm(num_channels=out_channels, eps=eps)
         self.conv1 = Conv2d(
@@ -663,7 +663,6 @@ class DhariwalUNetVideo(Module):
             class_labels = class_labels.flatten(0, 1)
         if self.map_augment is not None:
             augment_labels = augment_labels.flatten(0, 1)
-            
         emb = self.map_noise(noise_labels)
         if self.map_augment is not None and augment_labels is not None:
             emb = emb + self.map_augment(augment_labels)

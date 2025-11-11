@@ -25,7 +25,7 @@ hydra:
 
 # Training parameters
 job: 
-   name: agulhas_llc4320_video_diffusion_conditioned_fluxes_9step_shallow_wide_sigma_loguniform2e-3-800
+   name: agulhas_llc4320_5step_nosuper_128x128_sigma_loguniform1e-3-300_batch24
 training:
     perf:
         fp_optimizations: amp-bf16
@@ -44,7 +44,7 @@ training:
         # Batch size per GPU. Set to "auto" to automatically determine the batch
         # size based on the number of GPUs.
 
-        lr: 0.0001
+        lr: 0.0002
         # Learning rate
         lr_rampup: 100000
         # Rampup for learning rate, in number of samples
@@ -53,11 +53,11 @@ training:
     io:
         print_progress_freq: 1000
         # How often to print progress
-        save_checkpoint_freq: 50000
+        save_checkpoint_freq: 10000
         # How often to save the checkpoints, measured in number of processed samples
         save_n_recent_checkpoints: -1
         # Set to a positive integer to only keep the most recent n checkpoints
-        validation_freq: 50000
+        validation_freq: 10000
         # how often to record the validation loss, measured in number of processed samples
         validation_steps: 16
         # how many loss evaluations are used to compute the validation loss per checkpoint

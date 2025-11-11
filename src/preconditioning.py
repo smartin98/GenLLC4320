@@ -359,3 +359,167 @@ class EDMVideoPrecondEmbeddings(Module):
             The tensor representation of the provided sigma value(s).
         """
         return torch.as_tensor(sigma)
+
+
+class EDMVideoPrecondEmbeddingsMultiDiffusion(Module):
+    def __init__(
+        self,
+        model: EDMVideoPrecondEmbeddings,
+        T: int,
+        H: int,
+        W: int,
+        t: int,
+        h: int,
+        w: int,
+        s_t: int,
+        s_h: int,
+        s_w: int,
+        max_batch_size: int = None,
+    ):
+        super().__init__(meta=EDMVideoPrecondMetaData)
+        self.model = model
+        self.T = T
+        self.H = H
+        self.W = W
+        self.t = t
+        self.h = h
+        self.w = w
+        self.s_t = s_t
+        self.s_h = s_h
+        self.s_w = s_w
+        self.max_batch_size = max_batch_size
+        from src.multidiffusion import get_patch_dims
+        self.out_T, self.out_H, self.out_W = get_patch_dims(
+            T, H, W, t, h, w, s_t, s_h, s_w
+        )
+        self.total_patches_per_sample = self.out_T * self.out_H * self.out_W
+
+    def forward(
+        self,
+        x,
+        sigma,
+        day_of_year,
+        second_of_day,
+        lon,
+        condition=None,
+        class_labels=None,
+        force_fp32=False,
+        **model_kwargs,
+    ):
+        from src.multidiffusion import (
+            extract_3d_patches,
+            extract_patches_from_2dspatial,
+            extract_time_patches,
+            hanning_3d,
+            fold_3d_patches,
+        )
+
+        B, T, C, H, W = x.shape
+        device = x.device
+        dtype = x.dtype
+        
+        # Patchify video - returns (B*out_T*out_H*out_W, t, C, h, w)
+        x_patchified = extract_3d_patches(
+            x, self.t, self.h, self.w, self.s_t, self.s_h, self.s_w
+        )
+
+        # Patchify condition if present
+        if condition is not None:
+            condition_patchified = condition
+            if condition_patchified.shape[0] != x_patchified.shape[0]:
+                raise ValueError("Condition input should already be patchified, condition patchification is implemented in src.multidiffusion.py")
+        else:
+            condition_patchified = None
+
+        # Patchify spatial embeddings - returns (B*out_T*out_H*out_W, h, w)
+        lon_patchified = extract_patches_from_2dspatial(
+            lon, self.t, self.h, self.w, self.s_t, self.s_h, self.s_w, T
+        )
+
+        # Patchify temporal embeddings - returns (B*out_T*out_H*out_W, t)
+        doy_patchified = extract_time_patches(
+            day_of_year, self.t, self.s_t, self.out_H, self.out_W
+        )
+        sod_patchified = extract_time_patches(
+            second_of_day, self.t, self.s_t, self.out_H, self.out_W
+        )
+
+        # Expand class_labels if present
+        if class_labels is not None:
+            label_dim = class_labels.shape[2]
+            class_labels_patchified = torch.stack([
+                extract_time_patches(class_labels[:, :, ld], self.t, self.s_t, self.out_H, self.out_W)
+                for ld in range(label_dim)
+            ], dim=-1)  # (B*out_T*out_H*out_W, t, label_dim)
+        else:
+            class_labels_patchified = None
+
+        # Process patches in batches
+        total_patches = x_patchified.shape[0]
+        outputs = []
+
+        batch_size = self.max_batch_size if self.max_batch_size is not None else total_patches
+
+        for start_idx in range(0, total_patches, batch_size):
+            end_idx = min(start_idx + batch_size, total_patches)
+
+            batch_x = x_patchified[start_idx:end_idx]
+            batch_sigma = sigma.unsqueeze(0).repeat(end_idx-start_idx, self.t)
+            batch_doy = doy_patchified[start_idx:end_idx]
+            batch_sod = sod_patchified[start_idx:end_idx]
+            batch_lon = lon_patchified[start_idx:end_idx]
+            batch_condition = (
+                condition_patchified[start_idx:end_idx]
+                if condition_patchified is not None
+                else None
+            )
+            batch_class_labels = (
+                class_labels_patchified[start_idx:end_idx]
+                if class_labels_patchified is not None
+                else None
+            )
+            
+            batch_output = self.model(
+                x = batch_x,
+                sigma = batch_sigma,
+                day_of_year = batch_doy,
+                second_of_day = batch_sod,
+                lon = batch_lon,
+                condition = batch_condition,
+                class_labels = batch_class_labels,
+                force_fp32 = force_fp32,
+                **model_kwargs,
+            )
+            
+            outputs.append(batch_output)
+
+        # Concatenate all batch outputs - (B*patches, t, C, h, w)
+        output_patchified = torch.cat(outputs, dim=0)
+
+        # Create Hanning window for smooth blending
+        window = hanning_3d(self.t, self.h, self.w, device=device, dtype=dtype)
+        window = window.unsqueeze(0).unsqueeze(2)  # (1, t, 1, h, w)
+
+        # Unpatchify
+        output = fold_3d_patches(
+            output_patchified,
+            window,
+            B,
+            C,
+            T,
+            H,
+            W,
+            self.t,
+            self.h,
+            self.w,
+            self.s_t,
+            self.s_h,
+            self.s_w,
+        )
+
+        return output
+
+    @staticmethod
+    def round_sigma(sigma: Union[float, List, torch.Tensor]):
+        return torch.as_tensor(sigma)
+
