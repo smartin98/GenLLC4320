@@ -6,6 +6,8 @@ movie.py
 *.avi
 *.mp4
 *.log
+*.gif
+*.ipynb
 tensorboard/
 
 # Byte-compiled / optimized / DLL files

@@ -25,7 +25,7 @@ hydra:
 
 # Training parameters
 job: 
-   name: agulhas_llc4320_5step_nosuper_128x128_sigma_loguniform1e-3-300_batch24
+   name: agulhas_llc4320_5step_sst_video_diff_unet_128x128_sigma_loguniform1e-3-300_lr5e-5
 training:
     perf:
         fp_optimizations: amp-bf16
@@ -36,7 +36,7 @@ training:
         songunet_checkpoint_level: 0 # 0 means no checkpointing
         # Gradient checkpointing level, value is number of layers to checkpoint
     hp:
-        training_duration: 10000000
+        training_duration: 5000000
         # Training duration based on the number of processed samples
         total_batch_size: 48
         # Total batch size
@@ -44,16 +44,16 @@ training:
         # Batch size per GPU. Set to "auto" to automatically determine the batch
         # size based on the number of GPUs.
 
-        lr: 0.0002
+        lr: 0.00005
         # Learning rate
-        lr_rampup: 100000
+        lr_rampup: 50000
         # Rampup for learning rate, in number of samples
-        lr_decay: 0.98
-        grad_clip_threshold: null
+        lr_decay: 0.98 # switched to cosine so has no effect!
+        grad_clip_threshold: 1.0 #null
     io:
         print_progress_freq: 1000
         # How often to print progress
-        save_checkpoint_freq: 10000
+        save_checkpoint_freq: 50000
         # How often to save the checkpoints, measured in number of processed samples
         save_n_recent_checkpoints: -1
         # Set to a positive integer to only keep the most recent n checkpoints

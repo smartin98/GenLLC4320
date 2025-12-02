@@ -77,7 +77,7 @@ class EDMVideoPrecond(Module):
     sigma_max : float
         Maximum supported noise level, by default inf.
     sigma_data : float
-        Expected standard deviation of the training data, by default 0.5.
+        Expected standard deviation of the training data, by default 1.0.
     model_type :str
         Class name of the underlying model, by default "DhariwalUNet".
     img_in_channels: int
@@ -105,7 +105,7 @@ class EDMVideoPrecond(Module):
         use_fp16=False,
         sigma_min=0.0,
         sigma_max=float("inf"),
-        sigma_data=0.5,
+        sigma_data=1.0,
         model_type="DhariwalUNetVideo",
         img_in_channels=None,
         img_out_channels=None,
@@ -227,7 +227,7 @@ class EDMVideoPrecondEmbeddings(Module):
     sigma_max : float
         Maximum supported noise level, by default inf.
     sigma_data : float
-        Expected standard deviation of the training data, by default 0.5.
+        Expected standard deviation of the training data, by default 1.0.
     model_type :str
         Class name of the underlying model, by default "DhariwalUNet".
     img_in_channels: int
@@ -255,7 +255,7 @@ class EDMVideoPrecondEmbeddings(Module):
         use_fp16=False,
         sigma_min=0.0,
         sigma_max=float("inf"),
-        sigma_data=0.5,
+        sigma_data=1.0,
         model_type="DhariwalUNetVideo",
         img_in_channels=None,
         img_out_channels=None,

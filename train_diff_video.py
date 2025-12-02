@@ -89,8 +89,7 @@ def main(cfg: DictConfig) -> None:
     ema_halflife_kimg=500
     ema_rampup_ratio=0.05
 
-    sigma_min = 1e-3
-    sigma_max = 300
+    
 
     # Initialize distributed environment for training
     DistributedManager.initialize()
@@ -104,6 +103,9 @@ def main(cfg: DictConfig) -> None:
 
     # Resolve and parse configs
     OmegaConf.resolve(cfg)
+
+    sigma_min = cfg.training.hp.sigma_min
+    sigma_max = cfg.training.hp.sigma_max
 
     # dataset_cfg = OmegaConf.to_container(cfg.dataset)  # TODO needs better handling
 
@@ -142,7 +144,7 @@ def main(cfg: DictConfig) -> None:
                             normalisations = normalisations,
                             t_size = 5,
                             video_diffusion = True,
-                            size = 128,
+                            size = 256,
                           )
 
     dataset_val = LLC_Diffusion_Conditioning('input_data/val_agulhas_updated.zarr',
@@ -151,7 +153,7 @@ def main(cfg: DictConfig) -> None:
                             normalisations = normalisations,
                             t_size = 5,
                             video_diffusion = True,
-                            size = 128,
+                            size = 256,
                           )
 
     def worker_init_fn(worker_id):
@@ -218,11 +220,11 @@ def main(cfg: DictConfig) -> None:
             "img_resolution": dataset_train.size,
             "use_fp16": fp16,
             # "checkpoint_level": songunet_checkpoint_level,
-            "num_blocks": 4,
+            "num_blocks": 3,
             "model_channels": 128,
             "attn_resolutions": [32,16],
             "temporal_attn_resolutions": [64,32,16],
-            "channel_mult": [1,2,3,4],
+            "channel_mult": [1,2,2,3,4],
             "time_length": dataset_train.t_size,
             "label_dim": len(dataset_train.condition_channels),
             "add_positional_encoding": False,
@@ -231,7 +233,7 @@ def main(cfg: DictConfig) -> None:
     # if hasattr(cfg.model, "model_args"):  # override defaults from config file
     #     model_args.update(OmegaConf.to_container(cfg.model.model_args))
     
-    model = EDMVideoPrecond(
+    model = EDMVideoPrecondEmbeddings(
         sigma_min = sigma_min, # following Karras et al. to prevent instability at zero noise level.
         sigma_max = sigma_max,
         **model_args,
@@ -328,7 +330,7 @@ def main(cfg: DictConfig) -> None:
 
             with torch.autocast("cuda", dtype=amp_dtype, enabled=enable_amp):
                 loss = loss_fn(**loss_fn_kwargs)
-            loss = loss.sum() / (batch_size_per_gpu * dataset_train.t_size * len(dataset_train.channels) * dataset_train.size ** 2)
+            loss = loss.mean() #/ (batch_size_per_gpu * dataset_train.t_size * len(dataset_train.channels) * dataset_train.size ** 2)
             loss_accum += loss / num_accumulation_rounds
             loss.backward()
 
@@ -366,14 +368,38 @@ def main(cfg: DictConfig) -> None:
 
         # Update weights.
         lr_rampup = cfg.training.hp.lr_rampup  # ramp up the learning rate
+        # for g in optimizer.param_groups:
+        #     if lr_rampup > 0:
+        #         g["lr"] = cfg.training.hp.lr * min(cur_nimg / lr_rampup, 1)
+        #     if cur_nimg >= lr_rampup:
+        #         g["lr"] *= cfg.training.hp.lr_decay ** ((cur_nimg - lr_rampup) // 1e6)
+        #     current_lr = g["lr"]
+        #     if dist.rank == 0:
+        #         writer.add_scalar("learning_rate", current_lr, cur_nimg)
+        total_nimg = cfg.training.hp.training_duration
+        ramp = cfg.training.hp.lr_rampup
+        base_lr = cfg.training.hp.lr
         for g in optimizer.param_groups:
-            if lr_rampup > 0:
-                g["lr"] = cfg.training.hp.lr * min(cur_nimg / lr_rampup, 1)
-            if cur_nimg >= lr_rampup:
-                g["lr"] *= cfg.training.hp.lr_decay ** ((cur_nimg - lr_rampup) // 1e6)
+        
+            # --- 1. Warmup (linear ramp) ---
+            if ramp > 0 and cur_nimg < ramp:
+                warmup_lr = base_lr * (cur_nimg / ramp)
+                g["lr"] = warmup_lr
+            else:
+                # --- 2. Cosine decay after warmup ---
+                progress = (cur_nimg - ramp) / max(1, total_nimg - ramp)
+                progress = min(max(progress, 0.0), 1.0)  # clamp 0→1
+        
+                # Cosine schedule from 1.0 → 0.0 multiplier
+                cosine_mult = 0.5 * (1 + math.cos(math.pi * progress))
+        
+                g["lr"] = base_lr * cosine_mult
+        
+            # log
             current_lr = g["lr"]
             if dist.rank == 0:
                 writer.add_scalar("learning_rate", current_lr, cur_nimg)
+                
         handle_and_clip_gradients(
             model, grad_clip_threshold=cfg.training.hp.grad_clip_threshold
         )
@@ -420,8 +446,8 @@ def main(cfg: DictConfig) -> None:
 
 
                     loss_valid = (
-                        loss_valid.sum()
-                        / (batch_size_per_gpu * dataset_train.t_size * len(dataset_train.channels) * dataset_train.size ** 2)
+                        loss_valid.mean()
+                       # / (batch_size_per_gpu * dataset_train.t_size * len(dataset_train.channels) * dataset_train.size ** 2)
                     ).cpu().item()
                     valid_loss_accum += loss_valid / cfg.training.io.validation_steps
 

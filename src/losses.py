@@ -4,6 +4,8 @@ import numpy as np
 import torch
 from torch import Tensor
 
+### 11/24/2025: change sigma_data to 1.0 from 0.5 to match our actual data dist...
+
 
 class EDMVideoLoss:
     """
@@ -16,7 +18,7 @@ class EDMVideoLoss:
     P_std: float, optional:
         Standard deviation for `sigma` computation, by default 1.2.
     sigma_data: float, optional
-        Standard deviation for data, by default 0.5.
+        Standard deviation for data, by default 1.0.
 
     Note
     ----
@@ -26,7 +28,7 @@ class EDMVideoLoss:
     """
 
     def __init__(
-        self, P_mean: float = -1.2, P_std: float = 1.2, sigma_data: float = 0.5
+        self, P_mean: float = -1.2, P_std: float = 1.2, sigma_data: float = 1.0
     ):
         self.P_mean = P_mean
         self.P_std = P_std
@@ -63,7 +65,7 @@ class EDMVideoLoss:
             A tensor representing the loss calculated based on the network's
             predictions.
         """
-        rnd_normal = torch.randn([images.shape[0], images.shape[1], 1, 1, 1], device=images.device)
+        rnd_normal = torch.randn([images.shape[0], 1, 1, 1, 1], device=images.device).repeat(1,images.shape[1],1,1,1)
         sigma = (rnd_normal * self.P_std + self.P_mean).exp()
         weight = (sigma**2 + self.sigma_data**2) / (sigma * self.sigma_data) ** 2
         y, augment_labels = (
@@ -97,7 +99,7 @@ class EDMVideoLossLogUniform:
     P_std: float, optional:
         Standard deviation for `sigma` computation, by default 1.2.
     sigma_data: float, optional
-        Standard deviation for data, by default 0.5.
+        Standard deviation for data, by default 1.0.
 
     Note
     ----
@@ -107,7 +109,7 @@ class EDMVideoLossLogUniform:
     """
 
     def __init__(
-        self, sigma_min: float = 0.002, sigma_max: float = 80, sigma_data: float = 0.5
+        self, sigma_min: float = 0.002, sigma_max: float = 80, sigma_data: float = 1.0
     ):
         self.sigma_min = sigma_min
         self.sigma_max = sigma_max
@@ -116,7 +118,7 @@ class EDMVideoLossLogUniform:
     def _sample_sigma_like_loguniform(self, x):
         sigma_min = torch.tensor(self.sigma_min, device=x.device)
         sigma_max = torch.tensor(self.sigma_max, device=x.device)
-        u = torch.rand([x.shape[0], x.shape[1], 1, 1, 1], device=x.device)
+        u = torch.rand([x.shape[0], 1, 1, 1, 1], device=x.device).repeat(1,x.shape[1],1,1,1)
         us = torch.log(sigma_min) + u * (torch.log(sigma_max) - torch.log(sigma_min))
         return torch.exp(us)
 
@@ -187,7 +189,7 @@ class EDMLossLogUniform:
     P_std: float, optional:
         Standard deviation for `sigma` computation, by default 1.2.
     sigma_data: float, optional
-        Standard deviation for data, by default 0.5.
+        Standard deviation for data, by default 1.0.
 
     Note
     ----
@@ -197,7 +199,7 @@ class EDMLossLogUniform:
     """
 
     def __init__(
-        self, sigma_min: float = 0.002, sigma_max: float = 80, sigma_data: float = 0.5
+        self, sigma_min: float = 0.002, sigma_max: float = 80, sigma_data: float = 1.0
     ):
         self.sigma_min = sigma_min
         self.sigma_max = sigma_max
@@ -277,7 +279,7 @@ class EDMLossChannelWeighting:
     P_std: float, optional:
         Standard deviation for `sigma` computation, by default 1.2.
     sigma_data: float, optional
-        Standard deviation for data, by default 0.5.
+        Standard deviation for data, by default 1.0.
 
     Note
     ----
@@ -287,7 +289,7 @@ class EDMLossChannelWeighting:
     """
 
     def __init__(
-        self, P_mean: float = -1.2, P_std: float = 1.2, sigma_data: float = 0.5, channel_weights = None
+        self, P_mean: float = -1.2, P_std: float = 1.2, sigma_data: float = 1.0, channel_weights = None
     ):
         self.P_mean = P_mean
         self.P_std = P_std
@@ -363,7 +365,7 @@ class EDMLossConditioning:
     P_std: float, optional:
         Standard deviation for `sigma` computation, by default 1.2.
     sigma_data: float, optional
-        Standard deviation for data, by default 0.5.
+        Standard deviation for data, by default 1.0.
 
     Note
     ----
@@ -373,7 +375,7 @@ class EDMLossConditioning:
     """
 
     def __init__(
-        self, P_mean: float = -1.2, P_std: float = 1.2, sigma_data: float = 0.5
+        self, P_mean: float = -1.2, P_std: float = 1.2, sigma_data: float = 1.0
     ):
         self.P_mean = P_mean
         self.P_std = P_std
