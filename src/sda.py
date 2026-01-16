@@ -65,44 +65,37 @@ class VPSDE(nn.Module):
             return x
 
     def sample(
-        self,
-        shape: Size = (),
-        c: Tensor = None,
-        steps: int = 64,
-        corrections: int = 0,
-        tau: float = 1.0,
-    ) -> Tensor:
-        r"""Samples from :math:`p(x(0))`.
-
-        Arguments:
-            shape: The batch shape.
-            c: The optional context.
-            steps: The number of discrete time steps.
-            corrections: The number of Langevin corrections per time steps.
-            tau: The amplitude of Langevin steps.
-        """
-
-        x = torch.randn(shape + self.shape).to(self.device)
+            self,
+            shape: Size = (),
+            c: Tensor = None,
+            steps: int = 64,
+            corrections: int = 0,
+            tau: float = 1.0,
+            **kwargs,
+        ) -> Tensor:
+    
+        x = torch.randn(shape + self.shape).to(self.device.device)
         x = x.reshape(-1, *self.shape)
-
+    
         time = torch.linspace(1, 0, steps + 1).to(self.device)
         dt = 1 / steps
-
+        
         with torch.no_grad():
             for t in tqdm(time[:-1], ncols=88):
                 # Predictor
                 r = self.mu(t - dt) / self.mu(t)
-                x = r * x + (self.sigma(t - dt) - r * self.sigma(t)) * self.eps(x, t)
+                x = r * x + (self.sigma(t - dt) - r * self.sigma(t)) * self.eps(x, t, **kwargs)
 
                 # Corrector
                 for _ in range(corrections):
                     z = torch.randn_like(x)
-                    eps = self.eps(x, t - dt)
+                    eps = self.eps(x, t - dt, **kwargs)
                     delta = tau / (eps.square().mean(dim=self.dims, keepdim=True) + 1e-6)
 
                     x = x - (delta * eps + torch.sqrt(2 * delta) * z) * self.sigma(t - dt)
 
         return x.reshape(shape + self.shape)
+
 
     def loss(self, x: Tensor, c: Tensor = None, w: Tensor = None) -> Tensor:
         r"""Returns the denoising loss."""
