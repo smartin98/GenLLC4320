@@ -7,9 +7,26 @@ from tqdm import tqdm
 from src.multidiffusion import *
 
 class eps_edm(nn.Module):
-    def __init__(self, D: nn.Module, shape: Size, alpha: str = 'cos', eta: float = 1e-3):
+    r"""Converts denoising model trained in the EDM framework (Karras et al. 2022) to the epsilon used in SDA (Rozet & Louppe 2023), following the formula from appendix of Manshausen et al. 2024.
+
+        Arguments:
+            D: denoising neural network trained in EDM framework
+            shape: The batch shape.
+        """
+    def __init__(
+        self,
+        D_small: nn.Module,
+        D_large: nn.Module,
+        sigma_divide: float,
+        shape: Size,
+        alpha: str = 'cos',
+        eta: float = 1e-3,
+    ):
         super().__init__()
-        self.D = D
+
+        self.D_small = D_small
+        self.D_large = D_large
+        self.sigma_divide = sigma_divide
         self.shape = shape
         self.dims = tuple(range(-len(shape), 0))
         self.eta = eta
@@ -19,9 +36,11 @@ class eps_edm(nn.Module):
         elif alpha == 'cos':
             self.alpha = lambda t: torch.cos(math.acos(math.sqrt(eta)) * t) ** 2
         elif alpha == 'exp':
-            self.alpha = lambda t: torch.exp(math.log(eta) * t ** 2)
+            self.alpha = lambda t: torch.exp(math.log(eta) * t**2)
         else:
-            raise ValueError(f"Unknown alpha schedule: {alpha}")
+            raise ValueError()
+
+        self.register_buffer('device', torch.empty(()))
 
     def mu(self, t: Tensor) -> Tensor:
         return self.alpha(t)
@@ -29,30 +48,18 @@ class eps_edm(nn.Module):
     def sigma(self, t: Tensor) -> Tensor:
         return (1 - self.alpha(t) ** 2 + self.eta ** 2).sqrt()
 
-    def forward(self, x: Tensor, t: Tensor) -> Tensor:
-        shape = x.shape[-len(self.shape):]
-        has_time_dim = x.dim() == 5  # [B, T, C, H, W]
-
-        if has_time_dim:
-            B, T = x.shape[:2]
-            x = x.view(B * T, *x.shape[2:])
-            t = t.expand(B * T)
-        else:
-            B = x.shape[0]
-            t = t.expand(B)
-
-        t = t.view(-1, *[1] * len(shape)).to(x.device)
+    def forward(self, x: Tensor, t: Tensor, **kwargs) -> Tensor:
+        
+        B, T, C, H, W = x.shape
+        t = t.reshape(t.shape + (1,) * len(self.shape))
 
         mu = self.mu(t)
         sigma = self.sigma(t)
-
-        x_in = x / mu
-        out = (mu / sigma) * (x_in - self.D(x_in, sigma / mu))
-
-        if has_time_dim:
-            out = out.view(B, T, *out.shape[1:])
-
-        return out
+        sigma_reshape = sigma.unsqueeze(0).repeat(B,T)
+        if sigma/mu > self.sigma_divide:
+            return (mu / sigma) * (x / mu - self.D_large(x / mu, sigma_reshape / mu, **kwargs))
+        else:
+            return (mu / sigma) * (x / mu - self.D_small(x / mu, sigma_reshape / mu, **kwargs))
     
 class VPSDE(nn.Module):
     r"""Creates a noise scheduler for the variance preserving (VP) SDE.
@@ -265,12 +272,12 @@ class DistPatchedGaussianScore(nn.Module):
             eps = self.score_net(
                 x,
                 t,
-                day_of_year,
-                second_of_day,
-                lon,
-                condition,
-                class_labels,
-                force_fp32,
+                day_of_year = day_of_year,
+                second_of_day = second_of_day,
+                lon = lon,
+                condition = condition,
+                class_labels = class_labels,
+                force_fp32 = force_fp32,
             )
 
             x_ = (x - sigma * eps) / mu
@@ -342,6 +349,7 @@ class DistPatchedGaussianScore(nn.Module):
         sod_l = sod_p[start:end]
         y_l = y_p[start:end]
         std_l = std_p[start:end]
+        class_labels_l = class_labels[start:end]
 
         # Process in micro-batches
         eps_chunks = []
@@ -355,6 +363,7 @@ class DistPatchedGaussianScore(nn.Module):
 
             y_b = y_l[i : i + self.batch_per_gpu]
             std_b = std_l[i : i + self.batch_per_gpu]
+            class_labels_b = class_labels_l[i : i + self.batch_per_gpu]
 
             mask = y_b != 0
             if not mask.any():
@@ -369,15 +378,15 @@ class DistPatchedGaussianScore(nn.Module):
             eps_b = self.batched_call(
                 x_b,
                 t_b,
-                doy_b,
-                sod_b,
-                lon_b,
-                mask,
-                y_b[mask],
-                std_b[mask],
-                condition,
-                class_labels,
-                force_fp32,
+                day_of_year = doy_b,
+                second_of_day = sod_b,
+                lon = lon_b,
+                mask = mask,
+                y_obs = y_b[mask],
+                std_obs = std_b[mask],
+                condition = condition,
+                class_labels = class_labels_b,
+                force_fp32 = force_fp32,
             ).detach()
 
             eps_chunks.append(eps_b)
