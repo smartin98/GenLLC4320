@@ -143,49 +143,47 @@ class VPSDE(nn.Module):
                     x = x - (delta * eps + torch.sqrt(2 * delta) * z) * self.sigma(t - dt)
 
         return x.reshape(shape + self.shape)
-    
 
 
 class DistPatchedGaussianScore(nn.Module):
-    r"""Creates a score module for Gaussian inverse problems in a patched multi-diffusion setting.
+    r"""
+    Score module for Gaussian inverse problems in a patched multi-diffusion setting,
+    with optional patch-parallel distribution across GPUs.
 
-    .. math:: p(y | x) = N(y | A(x), Σ)
-
-    Note:
-        This module returns :math:`-\sigma(t) s(x(t), t | y)`. (i.e. epsilon)
+    Returns: -sigma(t) * s(x(t), t | y)  (i.e. epsilon)
     """
 
     def __init__(
         self,
-        y: Tensor, # dense, zero padded tensor for full domain containing instantaneous obs.
-        std: Union[float, Tensor], # dense, zero padded tensor for full domain containing error std of instantaneous obs.
+        y: Tensor,
+        std: Union[float, Tensor],
         score_net: nn.Module,
         gamma: Union[float, Tensor] = 1e-2,
-        alpha: str = 'cos',
+        alpha: str = "cos",
         eta: float = 1e-3,
         world_size: int = 1,
         rank: int = 0,
-        t = 5, # patch temporal size
-        h = 256, # patch height
-        w = 256, # patch width
-        s_t = 1, # temporal stride of patches
-        s_h = 1, # height stride of patches
-        s_w = 1,  # width stride of patches
-        batch_per_gpu: int = 1, # max batch size per gpu
+        t: int = 5,
+        h: int = 256,
+        w: int = 256,
+        s_t: int = 1,
+        s_h: int = 1,
+        s_w: int = 1,
+        batch_per_gpu: int = 1,
     ):
         super().__init__()
 
-        self.register_buffer('y', y)
-        self.register_buffer('std', torch.as_tensor(std))
-        self.register_buffer('gamma', torch.as_tensor(gamma))
+        # Persistent buffers
+        self.register_buffer("y", y)
+        self.register_buffer("std", torch.as_tensor(std))
+        self.register_buffer("gamma", torch.as_tensor(gamma))
 
-        self.y = y
-        self.std = std
         self.score_net = score_net
         self.eta = eta
-        self.gamma = gamma
+
         self.world_size = world_size
         self.rank = rank
+
         self.t = t
         self.h = h
         self.w = w
@@ -194,142 +192,223 @@ class DistPatchedGaussianScore(nn.Module):
         self.s_w = s_w
         self.batch_per_gpu = batch_per_gpu
 
-        if alpha == 'lin':
+        # Noise schedule
+        if alpha == "lin":
             self.alpha = lambda t: 1 - (1 - eta) * t
-        elif alpha == 'cos':
+        elif alpha == "cos":
             self.alpha = lambda t: torch.cos(math.acos(math.sqrt(eta)) * t) ** 2
-        elif alpha == 'exp':
+        elif alpha == "exp":
             self.alpha = lambda t: torch.exp(math.log(eta) * t**2)
         else:
-            raise ValueError()
-        
+            raise ValueError(f"Unknown alpha schedule: {alpha}")
+
+        # Cached buffers (initialized lazily)
+        self._eps_buf = None
+        self.register_buffer(
+            "_window",
+            hanning_3d(t, h, w).unsqueeze(0).unsqueeze(2),
+            persistent=False,
+        )
+
+    # ---------------------------------------------------------------------
+    # Noise schedule
+    # ---------------------------------------------------------------------
+
     def mu(self, t: Tensor) -> Tensor:
-        return self.alpha(t)
+        return self.alpha(t).clamp_min(1e-5)
 
     def sigma(self, t: Tensor) -> Tensor:
-        return (1 - self.alpha(t) ** 2 + self.eta ** 2).sqrt()
-    
-    def get_rank_range(self, total_patches: int) ->  Tuple[int, int]:
+        return (1 - self.alpha(t) ** 2 + self.eta**2).sqrt()
+
+    # ---------------------------------------------------------------------
+    # Distribution helpers
+    # ---------------------------------------------------------------------
+
+    def get_rank_range(self, total_patches: int) -> Tuple[int, int]:
         n_local = math.ceil(total_patches / self.world_size)
         start = self.rank * n_local
         end = min(start + n_local, total_patches)
-
         return start, end
-    
-    def batched_call(
-            self, x: Tensor, 
-            t: Tensor, 
-            day_of_year: Tensor,
-            second_of_day: Tensor,
-            lon: Tensor,
-            A: Callable,
-            y: Tensor,
-            std: Tensor,
-            condition=None,
-            class_labels=None,
-            force_fp32=False,
-            ) -> Tensor:
-        mu, sigma = self.mu(t), self.sigma(t)
 
+    # ---------------------------------------------------------------------
+    # Core posterior score computation
+    # ---------------------------------------------------------------------
+
+    def batched_call(
+        self,
+        x: Tensor,
+        t: Tensor,
+        day_of_year: Tensor,
+        second_of_day: Tensor,
+        lon: Tensor,
+        mask: Tensor,
+        y_obs: Tensor,
+        std_obs: Tensor,
+        condition=None,
+        class_labels=None,
+        force_fp32=False,
+    ) -> Tensor:
+        """
+        x:       [B, t, C, h, w]
+        mask:    boolean mask on x_ selecting observed entries
+        y_obs:   observed values (already masked)
+        std_obs: observation std (already masked)
+        """
+
+        mu = self.mu(t)
+        sigma = self.sigma(t)
+
+        # Enable gradients only where needed
         with torch.enable_grad():
             x = x.detach().requires_grad_(True)
 
-            eps = self.score_net(x, t, day_of_year, second_of_day, lon, condition, class_labels, force_fp32)
+            eps = self.score_net(
+                x,
+                t,
+                day_of_year,
+                second_of_day,
+                lon,
+                condition,
+                class_labels,
+                force_fp32,
+            )
 
             x_ = (x - sigma * eps) / mu
 
-            err = y - A(x_)
-            var = std ** 2 + self.gamma * (sigma / mu) ** 2
+            # Likelihood (Gaussian, deterministic A)
+            err = y_obs - x_[mask]
+            var = std_obs**2 + self.gamma * (sigma / mu) ** 2
 
-            log_p = -(err ** 2 / var).sum() / 2
+            log_p = -(err**2 / var).sum() * 0.5
 
-        s, = torch.autograd.grad(log_p, x)
+        (s,) = torch.autograd.grad(log_p, x)
 
         return eps - sigma * s
 
+    # ---------------------------------------------------------------------
+    # Forward
+    # ---------------------------------------------------------------------
+
     def forward(
-            self, 
-            x: Tensor, # [B, T, C, H, W] input noisy patches
-            t: Tensor, 
-            day_of_year: Tensor,
-            second_of_day: Tensor,
-            lon: Tensor,
-            condition=None,
-            class_labels=None,
-            force_fp32=False,
-            ) -> Tensor:
-        
-        mu, sigma = self.mu(t), self.sigma(t)
+        self,
+        x: Tensor,  # [B, T, C, H, W]
+        t: Tensor,
+        day_of_year: Tensor,
+        second_of_day: Tensor,
+        lon: Tensor,
+        condition=None,
+        class_labels=None,
+        force_fp32=False,
+    ) -> Tensor:
 
         B, T, C, H, W = x.shape
 
-        out_T = (T - self.t) // self.s_t + 1
-        out_H = (H - self.h) // self.s_h + 1
-        out_W = (W - self.w) // self.s_w + 1
-
-        x_patchified = extract_3d_patches(x, self.t, self.h, self.w, self.s_t, self.s_h, self.s_w) # [B * out_T * out_H * out_W, t, C, h, w]
-        lon_patchified = extract_patches_from_2dspatial(lon, self.t, self.h, self.w, self.s_t, self.s_h, self.s_w, T) # [B * out_H * out_W, h, w]
-        doy_patchified = extract_time_patches(day_of_year, self.t, self.s_t, out_H, out_W) # [B*out_T*out_H*out_W, t]
-        sod_patchified = extract_time_patches(second_of_day, self.t, self.s_t, out_H, out_W) # [B*out_T*out_H*out_W, t]
-
-        total_patches = x_patchified.shape[0]
-        start, end = self.get_rank_range(total_patches)
-
-        x_local = x_patchified[start:end] # patches for this gpu
-        lon_local = lon_patchified[start:end]
-        doy_local = doy_patchified[start:end]
-        sod_local = sod_patchified[start:end]
-
-        # predict eps, batching if necessary
-        eps_chunks = []
-        for i in range(0, x_local.shape[0], self.batch_per_gpu):
-
-            # STILL TO ADD: logic to create y, A, std for the batch from the global tensors...
-
-            x_batch = x_local[i:i + self.batch_per_gpu]
-            t_batch = t.expand(x_batch.shape[0])
-            doy_batch = doy_local[i:i + self.batch_per_gpu]
-            sod_batch = sod_local[i:i + self.batch_per_gpu]
-            lon_batch = lon_local[i:i + self.batch_per_gpu]
-
-            eps_batch = self.batched_call(
-                x_batch,
-                t_batch,
-                doy_batch,
-                sod_batch,
-                lon_batch,
-                A=self.A,
-                y=self.y,
-                std=self.std,
-                condition=condition,
-                class_labels=class_labels,
-                force_fp32=force_fp32,
-            ).detach()
-
-            eps_chunks.append(eps_batch)
-
-        eps = torch.cat(eps_chunks, dim=0)
-
-        # Allocate full patch buffer
-        eps_global = torch.zeros(
-            (total_patches, *eps.shape[1:]),
-            device=eps.device,
-            dtype=eps.dtype
+        # Patchify
+        x_p = extract_3d_patches(
+            x, self.t, self.h, self.w, self.s_t, self.s_h, self.s_w
+        )
+        lon_p = extract_patches_from_2dspatial(
+            lon, self.t, self.h, self.w, self.s_t, self.s_h, self.s_w, T
+        )
+        doy_p = extract_time_patches(
+            day_of_year, self.t, self.s_t,
+            (H - self.h) // self.s_h + 1,
+            (W - self.w) // self.s_w + 1,
+        )
+        sod_p = extract_time_patches(
+            second_of_day, self.t, self.s_t,
+            (H - self.h) // self.s_h + 1,
+            (W - self.w) // self.s_w + 1,
         )
 
-        # Write only local patches
-        eps_global[start:end] = eps
+        y_p = extract_3d_patches(
+            self.y.expand(B, -1, -1, -1, -1),
+            self.t, self.h, self.w,
+            self.s_t, self.s_h, self.s_w,
+        )
+        std_p = extract_3d_patches(
+            self.std.expand(B, -1, -1, -1, -1),
+            self.t, self.h, self.w,
+            self.s_t, self.s_h, self.s_w,
+        )
 
-        # Sum across ranks to gather all patches, since each rank only wrote to its own patch region
-        torch.distributed.all_reduce(eps_global, op=torch.distributed.ReduceOp.SUM)
+        total_patches = x_p.shape[0]
+        start, end = self.get_rank_range(total_patches)
 
-        eps = eps_global
+        # Local slices
+        x_l = x_p[start:end]
+        lon_l = lon_p[start:end]
+        doy_l = doy_p[start:end]
+        sod_l = sod_p[start:end]
+        y_l = y_p[start:end]
+        std_l = std_p[start:end]
 
-        # Create Hanning window for smooth blending
-        window = hanning_3d(self.t, self.h, self.w, device=eps.device, dtype=eps.dtype)
-        window = window.unsqueeze(0).unsqueeze(2)  # (1, t, 1, h, w)
+        # Process in micro-batches
+        eps_chunks = []
 
-        # Unpatchify
+        for i in range(0, x_l.shape[0], self.batch_per_gpu):
+            x_b = x_l[i : i + self.batch_per_gpu]
+            t_b = t.expand(x_b.shape[0])
+            doy_b = doy_l[i : i + self.batch_per_gpu]
+            sod_b = sod_l[i : i + self.batch_per_gpu]
+            lon_b = lon_l[i : i + self.batch_per_gpu]
+
+            y_b = y_l[i : i + self.batch_per_gpu]
+            std_b = std_l[i : i + self.batch_per_gpu]
+
+            mask = y_b != 0
+            if not mask.any():
+                eps_chunks.append(
+                    self.score_net(
+                        x_b, t_b, doy_b, sod_b, lon_b,
+                        condition, class_labels, force_fp32
+                    ).detach()
+                )
+                continue
+
+            eps_b = self.batched_call(
+                x_b,
+                t_b,
+                doy_b,
+                sod_b,
+                lon_b,
+                mask,
+                y_b[mask],
+                std_b[mask],
+                condition,
+                class_labels,
+                force_fp32,
+            ).detach()
+
+            eps_chunks.append(eps_b)
+
+        eps_local = torch.cat(eps_chunks, dim=0)
+
+        # -----------------------------------------------------------------
+        # Distributed gather (reuse buffer)
+        # -----------------------------------------------------------------
+
+        if self._eps_buf is None or self._eps_buf.shape[0] != total_patches:
+            self._eps_buf = torch.zeros(
+                (total_patches, *eps_local.shape[1:]),
+                device=eps_local.device,
+                dtype=eps_local.dtype,
+            )
+
+        self._eps_buf.zero_()
+        self._eps_buf[start:end] = eps_local
+
+        if self.world_size > 1:
+            torch.distributed.all_reduce(self._eps_buf, op=torch.distributed.ReduceOp.SUM)
+
+        eps = self._eps_buf
+
+        # -----------------------------------------------------------------
+        # Unpatchify with cached window
+        # -----------------------------------------------------------------
+
+        window = self._window.to(dtype=eps.dtype, device=eps.device)
+
         eps = fold_3d_patches(
             eps,
             window,
