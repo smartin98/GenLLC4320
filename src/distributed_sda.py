@@ -5,6 +5,8 @@ from typing import *
 from torch import Size, Tensor
 from tqdm import tqdm
 from src.multidiffusion import *
+from src.obs import downsample_btchw
+from torch.cuda.amp import autocast
 
 class eps_edm(nn.Module):
     r"""Converts denoising model trained in the EDM framework (Karras et al. 2022) to the epsilon used in SDA (Rozet & Louppe 2023), following the formula from appendix of Manshausen et al. 2024.
@@ -126,28 +128,47 @@ class VPSDE(nn.Module):
             steps: int = 64,
             corrections: int = 0,
             tau: float = 1.0,
+            rank: int = 0,
+            world_size: int = 1,
             **kwargs,
         ) -> Tensor:
-    
-        x = torch.randn(shape + self.shape).to(self.device.device)
-        x = x.reshape(-1, *self.shape)
+
+        device = self.device.device
+        
+        x = torch.empty(shape + self.shape, device=device)
+        
+        if rank == 0:
+            torch.manual_seed(12345)  # choose a fixed seed
+            x.copy_(torch.randn_like(x))
+        
+        if world_size > 1:
+            torch.distributed.broadcast(x, src=0)
     
         time = torch.linspace(1, 0, steps + 1).to(self.device)
         dt = 1 / steps
-        
-        with torch.no_grad():
-            for t in tqdm(time[:-1], ncols=88):
-                # Predictor
-                r = self.mu(t - dt) / self.mu(t)
-                x = r * x + (self.sigma(t - dt) - r * self.sigma(t)) * self.eps(x, t, **kwargs)
 
+        iterator = tqdm(time[:-1], ncols=88) if rank == 0 else time[:-1]
+
+        with torch.no_grad():
+            for t in iterator:
+                # Predictor
+                with autocast(dtype=torch.float16):
+                    r = self.mu(t - dt) / self.mu(t)
+                    eps = self.eps(x, t, **kwargs)
+                    x = r * x + (self.sigma(t - dt) - r * self.sigma(t)) * eps
+        
                 # Corrector
                 for _ in range(corrections):
-                    z = torch.randn_like(x)
-                    eps = self.eps(x, t - dt, **kwargs)
-                    delta = tau / (eps.square().mean(dim=self.dims, keepdim=True) + 1e-6)
-
-                    x = x - (delta * eps + torch.sqrt(2 * delta) * z) * self.sigma(t - dt)
+                    with autocast(dtype=torch.float16):
+                        z = torch.zeros_like(x)
+                        if rank == 0:
+                            z.copy_(torch.randn_like(x))
+                        if world_size > 1:
+                            torch.distributed.broadcast(z, src=0)
+        
+                        eps = self.eps(x, t - dt, **kwargs)
+                        delta = tau / (eps.square().mean(dim=self.dims, keepdim=True) + 1e-6)
+                        x = x - (delta * eps + torch.sqrt(2 * delta) * z) * self.sigma(t - dt)
 
         return x.reshape(shape + self.shape)
 
@@ -165,6 +186,8 @@ class DistPatchedGaussianScore(nn.Module):
         y: Tensor,
         std: Union[float, Tensor],
         score_net: nn.Module,
+        y_coarse: Optional[Tensor] = None,
+        std_coarse: Optional[Union[float, Tensor]] = None,
         gamma: Union[float, Tensor] = 1e-2,
         alpha: str = "cos",
         eta: float = 1e-3,
@@ -177,6 +200,8 @@ class DistPatchedGaussianScore(nn.Module):
         s_h: int = 1,
         s_w: int = 1,
         batch_per_gpu: int = 1,
+        coarse_bin: int = 24, # downsampling bin size for low res SST/SSS/SSH
+        
     ):
         super().__init__()
 
@@ -184,6 +209,14 @@ class DistPatchedGaussianScore(nn.Module):
         self.register_buffer("y", y)
         self.register_buffer("std", torch.as_tensor(std))
         self.register_buffer("gamma", torch.as_tensor(gamma))
+
+        if y_coarse is not None:
+            self.include_coarse = True
+            self.register_buffer("y_coarse", y_coarse)
+        else:
+            self.include_coarse = False
+        if std_coarse is not None:
+            self.register_buffer("std_coarse", torch.as_tensor(std_coarse))
 
         self.score_net = score_net
         self.eta = eta
@@ -198,6 +231,7 @@ class DistPatchedGaussianScore(nn.Module):
         self.s_h = s_h
         self.s_w = s_w
         self.batch_per_gpu = batch_per_gpu
+        self.coarse_bin = coarse_bin
 
         # Noise schedule
         if alpha == "lin":
@@ -213,7 +247,7 @@ class DistPatchedGaussianScore(nn.Module):
         self._eps_buf = None
         self.register_buffer(
             "_window",
-            hanning_3d(t, h, w).unsqueeze(0).unsqueeze(2),
+            hanning_3d(t, h, w, s_t).unsqueeze(0).unsqueeze(2),
             persistent=False,
         )
 
@@ -251,6 +285,9 @@ class DistPatchedGaussianScore(nn.Module):
         mask: Tensor,
         y_obs: Tensor,
         std_obs: Tensor,
+        y_coarse = None,
+        std_coarse = None,
+        mask_coarse = None,
         condition=None,
         class_labels=None,
         force_fp32=False,
@@ -282,9 +319,19 @@ class DistPatchedGaussianScore(nn.Module):
 
             x_ = (x - sigma * eps) / mu
 
-            # Likelihood (Gaussian, deterministic A)
+            # Likelihood (Gaussian)
             err = y_obs - x_[mask]
             var = std_obs**2 + self.gamma * (sigma / mu) ** 2
+
+            if y_coarse is not None:
+                x_coarse = downsample_btchw(x_, self.coarse_bin, mode = 'mean', temporal_mode = 'mean', keep_resolution = True)[:,0,] # returns (B,C,H,W)
+                x_coarse = x_coarse[mask_coarse] # select only downsampled channels...
+                # Likelihood (Gaussian)
+                err_coarse = y_coarse - x_coarse
+                var_coarse = std_coarse ** 2 + self.gamma * (sigma / mu) ** 2
+
+                err = torch.cat([err, err_coarse])
+                var = torch.cat([var, var_coarse])
 
             log_p = -(err**2 / var).sum() * 0.5
 
@@ -339,6 +386,18 @@ class DistPatchedGaussianScore(nn.Module):
             self.s_t, self.s_h, self.s_w,
         )
 
+        if self.include_coarse:
+            y_p_coarse = extract_3d_patches(
+                self.y_coarse.expand(B, -1, -1, -1, -1),
+                self.t, self.h, self.w,
+                self.s_t, self.s_h, self.s_w,
+            )
+            std_p_coarse = extract_3d_patches(
+                self.std_coarse.expand(B, -1, -1, -1, -1),
+                self.t, self.h, self.w,
+                self.s_t, self.s_h, self.s_w,
+            )
+        
         total_patches = x_p.shape[0]
         start, end = self.get_rank_range(total_patches)
 
@@ -349,7 +408,10 @@ class DistPatchedGaussianScore(nn.Module):
         sod_l = sod_p[start:end]
         y_l = y_p[start:end]
         std_l = std_p[start:end]
-        class_labels_l = class_labels[start:end]
+        if self.include_coarse:
+            y_l_coarse = y_p_coarse[start:end]
+            std_l_coarse = std_p_coarse[start:end]
+        class_labels_l = class_labels[start:end]        
 
         # Process in micro-batches
         eps_chunks = []
@@ -363,31 +425,60 @@ class DistPatchedGaussianScore(nn.Module):
 
             y_b = y_l[i : i + self.batch_per_gpu]
             std_b = std_l[i : i + self.batch_per_gpu]
+            if self.include_coarse:
+                y_b_coarse = y_l_coarse[i : i + self.batch_per_gpu]
+                std_b_coarse = std_l_coarse[i : i + self.batch_per_gpu]
+                y_b_coarse = y_b_coarse[:,self.t // 2]
+                std_b_coarse = std_b_coarse[:,self.t // 2]
+
             class_labels_b = class_labels_l[i : i + self.batch_per_gpu]
 
             mask = y_b != 0
+
+            if self.include_coarse:
+                mask_coarse = y_b_coarse != 0
+            
             if not mask.any():
+                print('No obs in patch!')
                 eps_chunks.append(
                     self.score_net(
-                        x_b, t_b, doy_b, sod_b, lon_b,
-                        condition, class_labels, force_fp32
+                        x_b + shifts, t_b, doy_b, sod_b, lon_b,
+                        condition, class_labels, force_fp32, shifts = -shifts
                     ).detach()
                 )
                 continue
 
-            eps_b = self.batched_call(
-                x_b,
-                t_b,
-                day_of_year = doy_b,
-                second_of_day = sod_b,
-                lon = lon_b,
-                mask = mask,
-                y_obs = y_b[mask],
-                std_obs = std_b[mask],
-                condition = condition,
-                class_labels = class_labels_b,
-                force_fp32 = force_fp32,
-            ).detach()
+            if self.include_coarse:
+                eps_b = self.batched_call(
+                    x_b,
+                    t_b,
+                    day_of_year = doy_b,
+                    second_of_day = sod_b,
+                    lon = lon_b,
+                    mask = mask,
+                    y_obs = y_b[mask],
+                    std_obs = std_b[mask],
+                    y_coarse = y_b_coarse[mask_coarse],
+                    std_coarse = std_b_coarse[mask_coarse],
+                    mask_coarse = mask_coarse,
+                    condition = condition,
+                    class_labels = class_labels_b,
+                    force_fp32 = force_fp32,
+                ).detach()
+            else:
+                eps_b = self.batched_call(
+                    x_b,
+                    t_b,
+                    day_of_year = doy_b,
+                    second_of_day = sod_b,
+                    lon = lon_b,
+                    mask = mask,
+                    y_obs = y_b[mask],
+                    std_obs = std_b[mask],
+                    condition = condition,
+                    class_labels = class_labels_b,
+                    force_fp32 = force_fp32,
+                ).detach()
 
             eps_chunks.append(eps_b)
 

@@ -1,8 +1,11 @@
 input_data/
 outputs/
 plots*
+pbs/*
 sandbox.ipynb
 movie.py
+*.npy
+core*
 *.avi
 *.mp4
 *.log

@@ -1,5 +1,6 @@
 import torch
 import numpy as np
+from scipy.signal.windows import kaiser_bessel_derived
 
 def get_patch_dims(T, H, W, t, h, w, s_t, s_h, s_w):
     out_T = (T - t) // s_t + 1
@@ -55,17 +56,26 @@ def extract_time_patches(times, t, s_t, out_H, out_W):
     # replicate across spatial tile count
     patches = patches.unsqueeze(2).unsqueeze(3)  # (B, out_T, 1, 1, t)
     patches = patches.expand(B, out_T, out_H, out_W, t)
-    return patches.reshape(B*out_T*out_H*out_W, t)
+    return patches.reshape(B * out_T * out_H * out_W, t)
 
-def hanning_3d(t, h, w, device=None, dtype=None):
-    """Create 3D Hanning window for blending overlapping patches.
+def hanning_3d(t, h, w, s_t, device=None, dtype=None):
+    """Create 3D Hanning window for blending overlapping patches. In time just use center s_t frames no blending (top hat window).
     
     Returns:
         window: (t, h, w) tensor with separable Hanning window
     """
+    if s_t % 2  == 0:
+        raise ValueError("s_t must be odd.")
     # wt = torch.hann_window(t, dtype=dtype, device=device, periodic=False)
     wt = torch.zeros(t, dtype=dtype, device=device)
-    wt[t // 2] = 1.0
+    if s_t > 1:
+        half_size = (s_t - 1) // 2
+        wt[(t // 2 - half_size):(t // 2 + half_size + 1):] = 1.0
+    else:
+        wt[t // 2] = 1.0
+
+    # wh = torch.from_numpy(kaiser_bessel_derived(h, 1 * np.pi)).to(dtype).to(device)
+    # ww = torch.from_numpy(kaiser_bessel_derived(w, 1 * np.pi)).to(dtype).to(device)
     wh = torch.hann_window(h, dtype=dtype, device=device, periodic=False)
     ww = torch.hann_window(w, dtype=dtype, device=device, periodic=False)
     win = wt[:, None, None] * wh[None, :, None] * ww[None, None, :]
@@ -141,7 +151,6 @@ def fold_3d_patches(patches, window,
                     elif ti == out_T - 1:
                         per_patch_window[t // 2:] = 1.0
                         
-                    
                     patch = patches[idx] * per_patch_window  # (t, C, h, w)
                     
                     out[b, pt0:pt0+t, :, ph0:ph0+h, pw0:pw0+w] += patch
@@ -360,7 +369,7 @@ def rescale_and_unpatchify(
     x_rescaled = x_patchified * patch_stds + patch_means
     
     # Create window once
-    window = hanning_3d(t, h, w, device=device, dtype=dtype)
+    window = hanning_3d(t, h, w, s_t, device=device, dtype=dtype)
     
     # Unpatchify
     output = fold_3d_patches(
