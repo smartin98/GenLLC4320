@@ -5,7 +5,7 @@ from typing import *
 from torch import Size, Tensor
 from tqdm import tqdm
 from src.multidiffusion import *
-from src.obs import downsample_btchw
+from src.obs import downsample_btchw, temporal_mean_and_gaussian
 from torch.cuda.amp import autocast
 
 class eps_edm(nn.Module):
@@ -200,7 +200,8 @@ class DistPatchedGaussianScore(nn.Module):
         s_h: int = 1,
         s_w: int = 1,
         batch_per_gpu: int = 1,
-        coarse_bin: int = 24, # downsampling bin size for low res SST/SSS/SSH
+        coarse_sigmas: list = [None, None, None, None, None], # downsampling smoothing kernel size for low res SST/SSS/SSH
+        coarse_trim: int = None, # trim this many pixels from edge of patch in coarse graining operation to avoid edge effects...
         
     ):
         super().__init__()
@@ -231,7 +232,8 @@ class DistPatchedGaussianScore(nn.Module):
         self.s_h = s_h
         self.s_w = s_w
         self.batch_per_gpu = batch_per_gpu
-        self.coarse_bin = coarse_bin
+        self.coarse_sigmas = coarse_sigmas
+        self.coarse_trim = coarse_trim
 
         # Noise schedule
         if alpha == "lin":
@@ -326,7 +328,8 @@ class DistPatchedGaussianScore(nn.Module):
             var = std_obs**2 + self.gamma * (sigma / mu) ** 2
 
             if y_coarse is not None:
-                x_coarse = downsample_btchw(x_, self.coarse_bin, mode = 'mean', temporal_mode = 'mean', keep_resolution = True)[:,0,] # returns (B,C,H,W)
+                x_coarse = temporal_mean_and_gaussian(x_, n_t = x.shape[1], sigmas = self.coarse_sigmas)[:, x.shape[1] // 2, :, :, :]
+                #downsample_btchw(x_, self.coarse_bin, mode = 'mean', temporal_mode = 'mean', keep_resolution = True)[:,0,] # returns (B,C,H,W)
                 x_coarse = x_coarse[mask_coarse] # select only downsampled channels...
                 # Likelihood (Gaussian)
                 err_coarse = y_coarse - x_coarse
@@ -484,24 +487,65 @@ class DistPatchedGaussianScore(nn.Module):
 
             eps_chunks.append(eps_b)
 
-        eps_local = torch.cat(eps_chunks, dim=0)
+        # eps_local = torch.cat(eps_chunks, dim=0)
+
+        # # -----------------------------------------------------------------
+        # # Distributed gather (reuse buffer)
+        # # -----------------------------------------------------------------
+
+        # if self._eps_buf is None or self._eps_buf.shape[0] != total_patches:
+        #     self._eps_buf = torch.zeros(
+        #         (total_patches, *eps_local.shape[1:]),
+        #         device=eps_local.device,
+        #         dtype=eps_local.dtype,
+        #     )
+
+        # self._eps_buf.zero_()
+        # self._eps_buf[start:end] = eps_local
+
+        # if self.world_size > 1:
+        #     torch.distributed.all_reduce(self._eps_buf, op=torch.distributed.ReduceOp.SUM)
+
+        eps_local = torch.cat(eps_chunks, dim=0)   # (end-start, ...)
 
         # -----------------------------------------------------------------
-        # Distributed gather (reuse buffer)
+        # Distributed gather (no zero padding, uneven chunks supported)
         # -----------------------------------------------------------------
-
+        
         if self._eps_buf is None or self._eps_buf.shape[0] != total_patches:
-            self._eps_buf = torch.zeros(
+            self._eps_buf = torch.empty(
                 (total_patches, *eps_local.shape[1:]),
                 device=eps_local.device,
                 dtype=eps_local.dtype,
             )
-
-        self._eps_buf.zero_()
-        self._eps_buf[start:end] = eps_local
-
+        
         if self.world_size > 1:
-            torch.distributed.all_reduce(self._eps_buf, op=torch.distributed.ReduceOp.SUM)
+            # compute sizes + offsets (deterministic)
+            sizes = []
+            offsets = []
+            for r in range(self.world_size):
+                s, e = self.get_rank_range(total_patches)
+                sizes.append(e - s)
+                offsets.append(s)
+        
+            # gather variable-sized chunks
+            gathered = [
+                torch.empty(
+                    (sizes[r], *eps_local.shape[1:]),
+                    device=eps_local.device,
+                    dtype=eps_local.dtype,
+                )
+                for r in range(self.world_size)
+            ]
+        
+            torch.distributed.all_gather(gathered, eps_local)
+        
+            # assemble into full buffer
+            for r, g in enumerate(gathered):
+                self._eps_buf[offsets[r]:offsets[r] + sizes[r]] = g
+        else:
+            # single rank
+            self._eps_buf[start:end] = eps_local
 
         eps = self._eps_buf
 

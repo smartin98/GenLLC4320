@@ -7,7 +7,7 @@ from src.models import *
 from src.embedding import *
 from src.distributed_sda import *
 from src.preprocess import *
-from src.obs import fetch_l3_obs, downsample_btchw, smooth_background
+from src.obs import fetch_l3_obs, downsample_btchw, smooth_background, temporal_mean_and_gaussian
 from src.multidiffusion import *
 
 from physicsnemo import Module
@@ -123,14 +123,23 @@ def main() -> None:
     s_t = 1
     s_h = 96
     s_w = 96
+
+    # L4 obs operator coarse-graining scales...
+    sigma_ssh = 30e3
+    sigma_sst = 15e3
+    sigma_sss = 30e3
+    dx = 1.6e3
+    sigma_ssh_px = sigma_ssh / dx
+    sigma_sst_px = sigma_sst / dx
+    sigma_sss_px = sigma_sss / dx
     
-    B, C, T, H, W = 1, 5, 10, 700, 700
+    B, C, T, H, W = 1, 5, 10, 400, 400
     
     
     # Temporal coarsening window used in preprocessing
     t_mean_window = 12  # 12-hourly averaging
 
-    coarse_downsample = 24
+    coarse_trim = 24
 
     if dist.rank == 0:
     
@@ -248,19 +257,19 @@ def main() -> None:
         x_star = x_star - x_background
         y = (y - x_background) * (torch.from_numpy(mask))
     
-        y_coarse = downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'mean', temporal_mode = 'window', keep_resolution = True)
-        std_coarse = downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'std', temporal_mode = 'window', keep_resolution = True) * 10
-    
+        y_coarse = temporal_mean_and_gaussian(x_star, n_t = 5, sigmas = [sigma_ssh_px, sigma_sst_px, sigma_sss_px, None, None]).contiguous() #downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'mean', temporal_mode = 'window', keep_resolution = True)
+        # std_coarse = downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'std', temporal_mode = 'window', keep_resolution = True) * 10
+        std_coarse = torch.ones_like(y_coarse) * 0.5
         # provide only coarse SST and SSS...
         # y_coarse[:,:,0] = 0 # SSH
         y_coarse[:,:,3] = 0 # U
         y_coarse[:,:,4] = 0 # V
     
         # remove outer border from the coarse obs...
-        y_coarse[:,:,:,:coarse_downsample] = 0
-        y_coarse[:,:,:,-coarse_downsample:] = 0
-        y_coarse[:,:,:,:,:coarse_downsample] = 0
-        y_coarse[:,:,:,:,-coarse_downsample:] = 0
+        y_coarse[:,:,:,:coarse_trim] = 0
+        y_coarse[:,:,:,-coarse_trim:] = 0
+        y_coarse[:,:,:,:,:coarse_trim] = 0
+        y_coarse[:,:,:,:,-coarse_trim:] = 0
 
         doy = day_of_year(ds_patch['time'].isel(time=slice(0,T)).values)
         sod = second_of_day(ds_patch['time'].isel(time=slice(0,T)).values)
@@ -280,6 +289,7 @@ def main() -> None:
         sod = sod.to(device)
         lon = lon.to(device)
         conditionings = conditionings.to(device)
+        
 
     else:
         # placeholders (must exist on all ranks)
@@ -342,7 +352,7 @@ def main() -> None:
             s_h = s_h,
             s_w = s_w,
             batch_per_gpu = 1,
-            coarse_bin = coarse_downsample,
+            coarse_sigmas = [sigma_ssh_px, sigma_sst_px, sigma_sss_px, None, None],
             y_coarse = y_coarse.to(device),
             std_coarse = std_coarse.to(device),
         )
@@ -358,9 +368,9 @@ def main() -> None:
     
 
     x = sde.sample((), 
-                   steps=128,#96, 
-                   corrections=1,#3, 
-                   tau=0.3, 
+                   steps=96,#96, 
+                   corrections=3,#3, 
+                   tau=0.1, 
                    day_of_year = doy.to(device),
                    second_of_day = sod.to(device),
                    lon = lon.to(device),
@@ -372,9 +382,10 @@ def main() -> None:
                   ).cpu().numpy()
 
     if dist.rank == 0:
-        np.save('osse_pred_large.npy', x)
-        np.save('osse_truth_large.npy', x_star.cpu().numpy())
-        np.save('osse_obs_large.npy', y.cpu().numpy())
+        np.save('osse_pred.npy', x)
+        np.save('osse_truth.npy', x_star.cpu().numpy())
+        np.save('osse_obs.npy', y.cpu().numpy())
+        np.save('osse_obs_coarse.npy', y_coarse.cpu().numpy())
         
 
 if __name__ == "__main__":

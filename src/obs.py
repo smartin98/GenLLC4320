@@ -627,7 +627,8 @@ def fetch_l3_obs(ds_patch, swot_idx = None, obs_year = 2024, modalities = ['swot
     else:
         return mask_total
 
-
+# DEPRECATED
+################
 def downsample_btchw(x, N, M=1, mode="mean", temporal_mode="window", keep_resolution=False):
     """
     Downsample video/image tensor in time and space, with optional temporal reduction and optional
@@ -698,6 +699,8 @@ def downsample_btchw(x, N, M=1, mode="mean", temporal_mode="window", keep_resolu
         x_down = x_up.view(B, T_out, C, H, W)
 
     return x_down
+##################
+
 
 def smooth_background(x, sigma, mode="reflect"):
     B, C, H, W = x.shape
@@ -718,3 +721,60 @@ def smooth_background(x, sigma, mode="reflect"):
     m = F.conv2d(m, g_w, groups=C)
 
     return m
+
+def temporal_running_mean(x, n_t):
+    """
+    Running mean over time with replicate padding.
+    x: (B, T, C, H, W)
+    """
+    if n_t == 1:
+        return x
+
+    pad = n_t // 2
+    left  = x[:, :1].repeat(1, pad, 1, 1, 1)
+    right = x[:, -1:].repeat(1, pad, 1, 1, 1)
+    x_pad = torch.cat([left, x, right], dim=1)
+
+    out = []
+    for t in range(x.shape[1]):
+        out.append(x_pad[:, t:t+n_t].mean(dim=1))
+    return torch.stack(out, dim=1)  # (B,T,C,H,W)
+
+def temporal_mean_and_gaussian(
+    x,
+    n_t,
+    sigmas,          # iterable of length C; entries can be float or None
+    pad_mode="reflect",
+):
+    """
+    x:      (B, T, C, H, W)
+    sigmas: list/tuple/tensor of length C (one sigma per channel),
+            use None to leave a channel unsmoothed
+    """
+    B, T, C, H, W = x.shape
+    assert len(sigmas) == C
+
+    # ---- temporal running mean ----
+    x = temporal_running_mean(x, n_t)
+
+    # ---- Gaussian coarse-graining ----
+    # treat time as channels
+    x = x.permute(0, 2, 1, 3, 4).reshape(B, C*T, H, W)
+    x_out = x.clone()
+
+    for c in range(C):
+        sigma = sigmas[c]
+        if sigma is None:
+            continue  # leave channel untouched
+
+        sl = slice(c*T, (c+1)*T)
+        x_out[:, sl] = smooth_background(
+            x[:, sl],
+            sigma=sigma,
+            mode=pad_mode
+        )
+
+    # ---- restore shape ----
+    x_out = x_out.view(B, C, T, H, W).permute(0, 2, 1, 3, 4)
+
+    return x_out
