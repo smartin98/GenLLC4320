@@ -147,7 +147,7 @@ class VPSDE(nn.Module):
         time = torch.linspace(1, 0, steps + 1).to(self.device)
         dt = 1 / steps
 
-        iterator = tqdm(time[:-1], ncols=88) if rank == 0 else time[:-1]
+        iterator = tqdm(time[:-1], ncols=88, disable=(rank != 0))
 
         with torch.no_grad():
             for t in iterator:
@@ -265,10 +265,12 @@ class DistPatchedGaussianScore(nn.Module):
     # Distribution helpers
     # ---------------------------------------------------------------------
 
-    def get_rank_range(self, total_patches: int) -> Tuple[int, int]:
-        n_local = math.ceil(total_patches / self.world_size)
-        start = self.rank * n_local
-        end = min(start + n_local, total_patches)
+    def get_rank_range(self, total_patches):
+        base = total_patches // self.world_size
+        rem  = total_patches % self.world_size
+
+        start = self.rank * base + min(self.rank, rem)
+        end   = start + base + (1 if self.rank < rem else 0)
         return start, end
 
     # ---------------------------------------------------------------------
@@ -438,15 +440,15 @@ class DistPatchedGaussianScore(nn.Module):
             if self.include_coarse:
                 mask_coarse = y_b_coarse != 0
             
-            if not mask.any():
-                print('No obs in patch!')
-                eps_chunks.append(
-                    self.score_net(
-                        x_b + shifts, t_b, doy_b, sod_b, lon_b,
-                        condition, class_labels, force_fp32, shifts = -shifts
-                    ).detach()
-                )
-                continue
+#            if not mask.any():
+#                print('No obs in patch!')
+#                eps_chunks.append(
+#                    self.score_net(
+#                        x_b + shifts, t_b, doy_b, sod_b, lon_b,
+#                        condition, class_labels, force_fp32, shifts = -shifts
+#                    ).detach()
+#                )
+#                continue
 
             if self.include_coarse:
                 eps_b = self.batched_call(

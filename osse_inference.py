@@ -115,7 +115,7 @@ def main() -> None:
     torch.cuda.manual_seed_all(seed)
 
     # Define inference domain
-    i0, j0, t0 = 300, 800, 500  # Starting indices
+    i0, j0, t0 = 300, 500, 500  # Starting indices
     
     t = 5
     h = 256
@@ -124,11 +124,13 @@ def main() -> None:
     s_h = 96
     s_w = 96
     
-    B, C, T, H, W = 1, 5, 40, 600, 600
+    B, C, T, H, W = 1, 5, 10, 700, 700
     
     
     # Temporal coarsening window used in preprocessing
     t_mean_window = 12  # 12-hourly averaging
+
+    coarse_downsample = 24
 
     if dist.rank == 0:
     
@@ -140,10 +142,17 @@ def main() -> None:
         channels = ['Eta_subinertial', 'Theta', 'Salt', 'U_subinertial', 'V_subinertial']
         condition_channels = ['oceTAUX', 'oceTAUY', 'oceQsw']
         
-        # Load your datasets
-        # Replace these paths with your actual data paths
-        ds_surf = xr.open_zarr('input_data/agulhas_llc_ssh_sst_sss_taux_tauy.zarr')
-        ds_fluxes = xr.open_zarr('input_data/agulhas_llc_fluxes.zarr')
+        # Load datasets
+        train = False
+        if train:
+            time_sel   = dict(time=slice('2011-11-14', None))
+        else:
+            time_sel   = dict(time=slice(None, '2011-11-14'))
+        
+        ds_surf = xr.open_zarr('input_data/agulhas_llc_ssh_sst_sss_taux_tauy.zarr').sel(**time_sel)
+        ds_uv   = xr.open_zarr('input_data/agulhas_llc_uv15m.zarr').sel(**time_sel)
+        ds_fluxes   = xr.open_zarr('input_data/agulhas_llc_fluxes.zarr').sel(**time_sel)
+        ds_SI   = xr.open_zarr('input_data/agulhas_llc_SIarea.zarr').sel(**time_sel)
         
         # Extract conditionings
         conditionings, theta_means, salt_means, doy, sod = extract_conditionings(
@@ -168,10 +177,6 @@ def main() -> None:
         )
         
         print(f"Conditionings shape: {conditionings.shape}")  # (n_patches, t, n_condition_channels)
-        print(f"Theta means shape: {theta_means.shape}")      # (n_patches, t)
-        print(f"Salt means shape: {salt_means.shape}")        # (n_patches, t)
-        print(f"Day of year shape: {doy.shape}")              # (n_patches, t)
-        print(f"Second of day shape: {sod.shape}")            # (n_patches, t)
         
         n_patches = theta_means.shape[0]
         
@@ -191,24 +196,6 @@ def main() -> None:
         
         if salt_channel_idx is not None:
             patch_means[:, :, salt_channel_idx] = salt_means
-    
-        ds = xr.open_zarr('input_data/agulhas_llc_ssh_sst_sss_taux_tauy.zarr', consolidated = True)
-    
-        train = False
-        if train:
-            store_path = 'input_data/train_agulhas_updated.zarr'
-            time_sel   = dict(time=slice('2011-11-14', None))
-        else:
-            store_path = 'input_data/val_agulhas_updated.zarr'
-            time_sel   = dict(time=slice(None, '2011-11-14'))
-        
-        # ----------------------------
-        # Open source datasets
-        # ----------------------------
-        ds_surf = xr.open_zarr('input_data/agulhas_llc_ssh_sst_sss_taux_tauy.zarr').sel(**time_sel)
-        ds_uv   = xr.open_zarr('input_data/agulhas_llc_uv15m.zarr').sel(**time_sel)
-        ds_fluxes   = xr.open_zarr('input_data/agulhas_llc_fluxes.zarr').sel(**time_sel)
-        ds_SI   = xr.open_zarr('input_data/agulhas_llc_SIarea.zarr').sel(**time_sel)
     
         size   = H
         t_size = (T+1)//2 * 24  # timesteps per patch
@@ -261,8 +248,6 @@ def main() -> None:
         x_star = x_star - x_background
         y = (y - x_background) * (torch.from_numpy(mask))
     
-        coarse_downsample = 24
-    
         y_coarse = downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'mean', temporal_mode = 'window', keep_resolution = True)
         std_coarse = downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'std', temporal_mode = 'window', keep_resolution = True) * 10
     
@@ -293,6 +278,7 @@ def main() -> None:
         std_coarse = std_coarse.to(device)
         doy = doy.to(device)
         sod = sod.to(device)
+        lon = lon.to(device)
         conditionings = conditionings.to(device)
 
     else:
@@ -306,7 +292,7 @@ def main() -> None:
         sod = torch.empty((1,T,), dtype=torch.float32).to(device)
         lon = torch.empty((1,H, W), dtype=torch.float32).to(device)
         out_T, out_H, out_W = get_patch_dims(T, H, W, t, h, w, s_t, s_h, s_w)
-        conditionings = torch.empty((out_T * out_H * out_W,t,), dtype=torch.float32).to(device)
+        conditionings = torch.empty((out_T * out_H * out_W,t,3), dtype=torch.float32).to(device)
 
     torch.distributed.barrier()
 
@@ -356,7 +342,7 @@ def main() -> None:
             s_h = s_h,
             s_w = s_w,
             batch_per_gpu = 1,
-            coarse_bin = coarse_downsample.to(device),
+            coarse_bin = coarse_downsample,
             y_coarse = y_coarse.to(device),
             std_coarse = std_coarse.to(device),
         )
@@ -364,7 +350,7 @@ def main() -> None:
     
     sde = VPSDE(
         posterior_score,
-        shape= x_patch.shape,#[1:],
+        shape= x_star.shape,#[1:],
         eta = eta,
         alpha = 'cos'
     ).to(device)

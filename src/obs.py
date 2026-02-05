@@ -12,6 +12,7 @@ from scipy.spatial import cKDTree
 from scipy.interpolate import griddata
 import os
 from pathlib import Path
+import re
 
 # replace year in a np array of np.datetimes with a different specified year.
 def override_year(dts, year):
@@ -407,6 +408,39 @@ def bin_alongtrack_to_grid(
     out[np.isnan(out)] = 0
 
     return out
+    
+def list_obs_files(
+    base_dir: str | Path,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    exclude_sats: list[str] | None = None,
+):
+    """
+    Return absolute paths to observation NetCDF files within [start, end].
+
+    Expected filename pattern:
+        SOME_SAT_DEPENDENT_PREFIX_YYYYMMDD_yyyymmdd.nc
+    """
+    base_dir = Path(base_dir).expanduser().resolve()
+    exclude_sats = set(exclude_sats or [])
+
+    date_re = re.compile(r'_(\d{8})_\d{8}\.nc$')
+
+    out = []
+    for sat_dir in base_dir.iterdir():
+        if not sat_dir.is_dir() or sat_dir.name in exclude_sats:
+            continue
+
+        for f in sat_dir.glob("*.nc"):
+            m = date_re.search(f.name)
+            if not m:
+                continue
+
+            obs_date = pd.to_datetime(m.group(1), format="%Y%m%d")
+            if start <= obs_date <= end:
+                out.append(str(f.resolve()))
+
+    return sorted(out)
 
 
 def fetch_nadir_ssh(nadir_dir, ds_patch, exclude_sats = None, obs_year = 2024):
@@ -565,7 +599,10 @@ def fetch_l3_obs(ds_patch, swot_idx = None, obs_year = 2024, modalities = ['swot
         track_mask = tracks.copy()
         track_mask[track_mask != 0] = 1
 
-        masks.append(track_mask.astype(mask_out.dtype))
+        mask_out = np.zeros((ds_patch['time'].values.shape[0], C, ds_patch['XC'].values.shape[0], ds_patch['XC'].values.shape[1]), dtype=swot_mask.dtype)
+        mask_out[:,0] = track_mask # insert nadir mask in SSH channel...
+
+        masks.append(mask_out)
 
     if 'sst' in modalities:
         sst = fetch_l3_sst(ds_patch,obs_year = obs_year)
