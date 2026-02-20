@@ -136,9 +136,8 @@ class VPSDE(nn.Module):
         device = self.device.device
         
         x = torch.empty(shape + self.shape, device=device)
-        
+
         if rank == 0:
-            torch.manual_seed(12345)  # choose a fixed seed
             x.copy_(torch.randn_like(x))
         
         if world_size > 1:
@@ -156,9 +155,14 @@ class VPSDE(nn.Module):
                     r = self.mu(t - dt) / self.mu(t)
                     eps = self.eps(x, t, **kwargs)
                     x = r * x + (self.sigma(t - dt) - r * self.sigma(t)) * eps
+
+                if float(t) > 0.5:
+                    corrections_t = 10
+                else:
+                    corrections_t = corrections
         
                 # Corrector
-                for _ in range(corrections):
+                for _ in range(corrections_t):
                     with autocast(dtype=torch.float16):
                         z = torch.zeros_like(x)
                         if rank == 0:
@@ -333,7 +337,7 @@ class DistPatchedGaussianScore(nn.Module):
                 x_coarse = x_coarse[mask_coarse] # select only downsampled channels...
                 # Likelihood (Gaussian)
                 err_coarse = y_coarse - x_coarse
-                var_coarse = std_coarse ** 2 + self.gamma * (sigma / mu) ** 2
+                var_coarse = std_coarse ** 2 + 10 * self.gamma * (sigma / mu) ** 2
 
                 err = torch.cat([err, err_coarse])
                 var = torch.cat([var, var_coarse])
@@ -435,6 +439,11 @@ class DistPatchedGaussianScore(nn.Module):
                 std_b_coarse = std_l_coarse[i : i + self.batch_per_gpu]
                 y_b_coarse = y_b_coarse[:,self.t // 2]
                 std_b_coarse = std_b_coarse[:,self.t // 2]
+                if self.coarse_trim is not None:
+                    y_b_coarse[:,:,:self.coarse_trim, :] = 0
+                    y_b_coarse[:,:,-self.coarse_trim:, :] = 0
+                    y_b_coarse[:,:,:,:self.coarse_trim] = 0
+                    y_b_coarse[:,:,:,-self.coarse_trim:] = 0
 
             class_labels_b = class_labels_l[i : i + self.batch_per_gpu]
 
@@ -508,44 +517,57 @@ class DistPatchedGaussianScore(nn.Module):
 
         eps_local = torch.cat(eps_chunks, dim=0)   # (end-start, ...)
 
-        # -----------------------------------------------------------------
-        # Distributed gather (no zero padding, uneven chunks supported)
-        # -----------------------------------------------------------------
-        
         if self._eps_buf is None or self._eps_buf.shape[0] != total_patches:
-            self._eps_buf = torch.empty(
+            self._eps_buf = torch.zeros(
                 (total_patches, *eps_local.shape[1:]),
                 device=eps_local.device,
                 dtype=eps_local.dtype,
             )
-        
+
+        self._eps_buf.zero_()
+        self._eps_buf[start:end] = eps_local
+
         if self.world_size > 1:
-            # compute sizes + offsets (deterministic)
-            sizes = []
-            offsets = []
-            for r in range(self.world_size):
-                s, e = self.get_rank_range(total_patches)
-                sizes.append(e - s)
-                offsets.append(s)
+            torch.distributed.all_reduce(self._eps_buf, op=torch.distributed.ReduceOp.SUM)
+
+        # -----------------------------------------------------------------
+        # Distributed gather (no zero padding, uneven chunks supported)
+        # -----------------------------------------------------------------
         
-            # gather variable-sized chunks
-            gathered = [
-                torch.empty(
-                    (sizes[r], *eps_local.shape[1:]),
-                    device=eps_local.device,
-                    dtype=eps_local.dtype,
-                )
-                for r in range(self.world_size)
-            ]
+        # if self._eps_buf is None or self._eps_buf.shape[0] != total_patches:
+        #     self._eps_buf = torch.empty(
+        #         (total_patches, *eps_local.shape[1:]),
+        #         device=eps_local.device,
+        #         dtype=eps_local.dtype,
+        #     )
         
-            torch.distributed.all_gather(gathered, eps_local)
+        # if self.world_size > 1:
+        #     # compute sizes + offsets (deterministic)
+        #     sizes = []
+        #     offsets = []
+        #     for r in range(self.world_size):
+        #         s, e = self.get_rank_range(total_patches)
+        #         sizes.append(e - s)
+        #         offsets.append(s)
         
-            # assemble into full buffer
-            for r, g in enumerate(gathered):
-                self._eps_buf[offsets[r]:offsets[r] + sizes[r]] = g
-        else:
-            # single rank
-            self._eps_buf[start:end] = eps_local
+        #     # gather variable-sized chunks
+        #     gathered = [
+        #         torch.empty(
+        #             (sizes[r], *eps_local.shape[1:]),
+        #             device=eps_local.device,
+        #             dtype=eps_local.dtype,
+        #         )
+        #         for r in range(self.world_size)
+        #     ]
+        
+        #     torch.distributed.all_gather(gathered, eps_local)
+        
+        #     # assemble into full buffer
+        #     for r, g in enumerate(gathered):
+        #         self._eps_buf[offsets[r]:offsets[r] + sizes[r]] = g
+        # else:
+        #     # single rank
+        #     self._eps_buf[start:end] = eps_local
 
         eps = self._eps_buf
 

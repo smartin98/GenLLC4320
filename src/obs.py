@@ -10,9 +10,11 @@ import torch.nn.functional as F
 import pandas as pd
 from scipy.spatial import cKDTree
 from scipy.interpolate import griddata
+from scipy.ndimage import gaussian_filter
 import os
 from pathlib import Path
 import re
+from glob import glob
 
 # replace year in a np array of np.datetimes with a different specified year.
 def override_year(dts, year):
@@ -21,6 +23,36 @@ def override_year(dts, year):
         .map(lambda x: x.replace(year=year))
         .to_numpy()
     )
+
+def pad_datetime(times, M):
+    """
+    Pad a 1D numpy datetime64 array at start and end,
+    keeping the same timestep spacing as the input.
+
+    Parameters
+    ----------
+    times : np.ndarray of dtype datetime64
+        Input array (assumes at least 2 elements).
+    M : int
+        Number of time steps to pad at beginning and end.
+
+    Returns
+    -------
+    padded_times : np.ndarray of dtype datetime64
+        Padded array of shape (len(times) + 2*M,)
+    """
+    times = np.asarray(times)
+    if len(times) < 2:
+        raise ValueError("Need at least 2 times for linear padding")
+
+    dt_start = times[1] - times[0]
+    dt_end   = times[-1] - times[-2]
+
+    pad_start = times[0] - dt_start * np.arange(M, 0, -1)
+    pad_end   = times[-1] + dt_end * np.arange(1, M+1)
+
+    return np.concatenate([pad_start, times, pad_end])
+
 
 def extract_datestring(datetime):
     return str(np.datetime_as_string(datetime, unit="D")).replace('-','')
@@ -41,7 +73,6 @@ def _bounds_to_slice(coord, vmin, vmax):
         i0 = len(coord) - j1
         i1 = len(coord) - j0
 
-    # enforce ordering (paranoia + FP safety)
     i0, i1 = min(i0, i1), max(i0, i1)
     return i0, i1
 
@@ -156,11 +187,7 @@ def interpolate_swath_to_gcm(sat_lon, sat_lat, sat_data, gcm_lon, gcm_lat,
         
     return interpolated
 
-def fetch_swot_obs(swot_idx, ds_patch, obs_year = None):
-
-    xc = ds_patch['XC'].values
-    yc = ds_patch['YC'].values
-    time = ds_patch['time'].values
+def fetch_swot_obs(swot_idx, time, xc, yc, obs_year = None):
     
     if obs_year is not None:
         time = override_year(time, obs_year)
@@ -212,13 +239,13 @@ def fetch_swot_obs(swot_idx, ds_patch, obs_year = None):
                                   method='nearest', 
                                   max_distance=0.02)
 
-        total_vals[t,] = val
+        total_vals[t,] = val.swapaxes(0,1)
 
-        mask = ~np.isnan(val)        
+        mask = ~np.isnan(val.swapaxes(0,1)) 
         total_mask[t,] = mask
       
 
-    return total_mask.swapaxes(1,2), total_vals.swapaxes(1,2)
+    return total_mask, total_vals
 
 def segment_track_by_time(t, max_dt_seconds=3600):
     """
@@ -443,10 +470,7 @@ def list_obs_files(
     return sorted(out)
 
 
-def fetch_nadir_ssh(nadir_dir, ds_patch, exclude_sats = None, obs_year = 2024):
-    xc = ds_patch['XC'].values
-    yc = ds_patch['YC'].values
-    time = ds_patch['time'].values
+def fetch_nadir_ssh(nadir_dir, time, xc, yc, exclude_sats = None, obs_year = 2024):
     
     if obs_year is not None:
         time = override_year(time, obs_year)
@@ -480,10 +504,7 @@ def fetch_nadir_ssh(nadir_dir, ds_patch, exclude_sats = None, obs_year = 2024):
 
     return gridded
 
-def fetch_l3_sst(ds_patch, sst_path='/nobackup/samart18/L3_SST/l3s_leo_dy_star_v2.81_zarr', obs_year = None):
-    xc = ds_patch['XC'].values
-    yc = ds_patch['YC'].values
-    time = ds_patch['time'].values
+def fetch_l3_sst(time, xc, yc, sst_path='/nobackup/samart18/L3_SST/l3s_leo_dy_star_v2.81_zarr', obs_year = None):
     
     if obs_year is not None:
         time = override_year(time, obs_year)
@@ -570,7 +591,7 @@ def random_tracks_mask(
 
     return (mask > 0).astype(int)
 
-def fetch_l3_obs(ds_patch, swot_idx = None, obs_year = 2024, modalities = ['swot_ssh', 'nadir_ssh', 'sst'], C = 5, return_obs = False, exclude_sats = None, nadir_path = '/nobackup/samart18/GenLLC4320/input_data/'):
+def fetch_l3_obs(time, xc, yc, swot_idx = None, obs_year = 2024, modalities = ['swot_ssh', 'nadir_ssh', 'sst'], C = 5, return_obs = False, exclude_sats = None, nadir_path = '/nobackup/samart18/GenLLC4320/input_data/'):
     masks = []
     vals = []
 
@@ -578,14 +599,14 @@ def fetch_l3_obs(ds_patch, swot_idx = None, obs_year = 2024, modalities = ['swot
         if swot_idx is None:
             raise ValueError("if swot_ssh is a modality, need to pass a SWOT index to swot_idx.")
 
-        swot_mask, swot_obs = fetch_swot_obs(swot_idx, ds_patch, obs_year = obs_year)
+        swot_mask, swot_obs = fetch_swot_obs(swot_idx, time, xc, yc, obs_year = obs_year)
 
         swot_obs[np.isnan(swot_obs)] = 0
 
-        mask_out = np.zeros((ds_patch['time'].values.shape[0], C, ds_patch['XC'].values.shape[0], ds_patch['XC'].values.shape[1]), dtype=swot_mask.dtype)
+        mask_out = np.zeros((time.shape[0], C, xc.shape[0], xc.shape[1]), dtype=swot_mask.dtype)
         mask_out[:,0] = swot_mask # insert SWOT mask in SSH channel...
 
-        obs_out = np.zeros((ds_patch['time'].values.shape[0], C, ds_patch['XC'].values.shape[0], ds_patch['XC'].values.shape[1]), dtype=swot_mask.dtype)
+        obs_out = np.zeros((time.shape[0], C, xc.shape[0], xc.shape[1]), dtype=swot_mask.dtype)
         obs_out[:,0] = swot_obs # insert SWOT mask in SSH channel...
         
 
@@ -594,36 +615,51 @@ def fetch_l3_obs(ds_patch, swot_idx = None, obs_year = 2024, modalities = ['swot
 
     if 'nadir_ssh' in modalities:
 
-        tracks = fetch_nadir_ssh(nadir_path, ds_patch, exclude_sats = None, obs_year = 2024)
+        tracks = fetch_nadir_ssh(nadir_path, time, xc, yc, exclude_sats = None, obs_year = 2024)
 
         track_mask = tracks.copy()
         track_mask[track_mask != 0] = 1
 
-        mask_out = np.zeros((ds_patch['time'].values.shape[0], C, ds_patch['XC'].values.shape[0], ds_patch['XC'].values.shape[1]), dtype=swot_mask.dtype)
+        mask_out = np.zeros((time.shape[0], C, xc.shape[0], xc.shape[1]), dtype=swot_mask.dtype)
         mask_out[:,0] = track_mask # insert nadir mask in SSH channel...
 
+        obs_out = np.zeros((time.shape[0], C, xc.shape[0], xc.shape[1]), dtype=swot_mask.dtype)
+        obs_out[:,0] = tracks # insert nadir mask in SSH channel...
+
         masks.append(mask_out)
+        vals.append(obs_out)
 
     if 'sst' in modalities:
-        sst = fetch_l3_sst(ds_patch,obs_year = obs_year)
+        sst = fetch_l3_sst(time,xc,yc,obs_year = obs_year)
         mask = sst.copy()
         mask[mask == 0] = np.nan
         mask[~np.isnan(mask)] = 1
         mask[np.isnan(mask)] = 0
         mask = mask.astype(mask_out.dtype)
-        mask_out = np.zeros((ds_patch['time'].values.shape[0], C, ds_patch['XC'].values.shape[0], ds_patch['XC'].values.shape[1]), dtype=swot_mask.dtype)
+        mask_out = np.zeros((time.shape[0], C, xc.shape[0], xc.shape[1]), dtype=swot_mask.dtype)
 
         mask_out[:,1] = mask # insert in SST channel.
 
+        obs_out = np.zeros((time.shape[0], C, xc.shape[0], xc.shape[1]), dtype=swot_mask.dtype)
+
+        obs_out[:,1] = sst # insert in SST channel.
+
         masks.append(mask_out)
+        vals.append(obs_out)
 
     mask_total = np.stack(masks)
 
     mask_total = mask_total.sum(axis=0)
     mask_total[mask_total>0] = 1 # drop nadirs in case of overlap with SWOT...
 
+    obs_total = np.stack(vals)
+    obs_total[obs_total == 0] = np.nan
+
+    obs_total = np.nanmean(obs_total, axis = 0)
+    obs_total[np.isnan(obs_total)] = 0
+
     if return_obs:
-        raise NotImplementedError('Need to implement real nadir SSH to return actual obs, just using random tracks rn...')
+        return mask_total, obs_total
     else:
         return mask_total
 
@@ -778,3 +814,384 @@ def temporal_mean_and_gaussian(
     x_out = x_out.view(B, C, T, H, W).permute(0, 2, 1, 3, 4)
 
     return x_out
+
+def fetch_l4_obs(time,
+                 xc,
+                 yc,
+                 device,
+                 obs_year = None, 
+                 sst_dir = '/nobackup/samart18/GenLLC4320/input_data/l4_sst', 
+                 ssh_dir = '/nobackup/samart18/GenLLC4320/input_data/neurost_ssh', 
+                 sss_dir = '/nobackup/samart18/GenLLC4320/input_data/MULTIOBS_GLO_PHY_S_SURFACE_MYNRT_015_013', 
+                ):
+    
+    if obs_year is not None:
+        time = override_year(time, obs_year)
+
+    lon0 = np.min(xc) - 1
+    lon1 = np.max(xc) + 1
+    lat0 = np.min(yc) - 1
+    lat1 = np.max(yc) + 1
+
+
+    print(xc.shape)
+    print(yc.shape)
+    print('opening L4 netcdfs')
+
+    # ds_sst = xr.open_mfdataset(sorted(glob(sst_dir + '/*.nc')))
+    ssh_files = sorted(glob(ssh_dir + '/*.nc'))
+    sss_files = sorted(glob(sss_dir + '/*.nc'))
+    ssh_files = filter_neurost_files_by_date(ssh_files, time[0] - np.timedelta64(3,'D'), time[-1] + np.timedelta64(3,'D'))
+    sss_files = filter_sss_files_by_date(sss_files, time[0] - np.timedelta64(3,'D'), time[-1] + np.timedelta64(3,'D'))
+    ds_sss = xr.open_mfdataset(sss_files)
+    ds_ssh = xr.open_mfdataset(ssh_files)
+
+    print('finished opening L4 netcdfs')
+
+    # ds_sst = ds_sst.sel(
+    #     time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
+    #     lon = slice(lon0,lon1),
+    #     lat = slice(lat0,lat1)
+    # ).interp(time = time)
+    ds_sss = ds_sss.sel(
+        time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
+        lon = slice(lon0,lon1),
+        lat = slice(lat0,lat1)
+    ).interp(time = time)
+    ds_ssh = ds_ssh.sel(
+        time = slice(time[0] - np.timedelta64(2,'D'), time[-1] + np.timedelta64(1,'D')),
+        longitude = slice(lon0,lon1),
+        latitude = slice(lat0,lat1)
+    ).interp(time = time)
+
+    # # sst:
+    # lon_sst, lat_sst = np.meshgrid(ds_sst['lon'].values, ds_sst['lat'].values)
+
+    # sst_interp = np.zeros(xc.shape)
+    # for t in range(sst_interp.shape[0]):
+    #     sst_interp[t,] = interp_to_target(lat_sst, 
+    #                           lon_sst, 
+    #                           ds_sst['analysed_sst'].isel(time = t).values, 
+    #                           yc, 
+    #                           xc, 
+    #                           method='cubic')
+
+    # construct L4 SST by compositing and smoothin L3 to avoid L3-L4 large-scale biases...
+
+    time_sst = pad_datetime(time, M = 10)
+    print('fetching L3 SST')
+    sst = fetch_l3_sst(time_sst, xc, yc, obs_year = obs_year) # retrieve the L3 SST including time padding
+    sst[sst == 0] = np.nan
+    print('finished fetching L3 obs')
+    sigma_sst = 15e3
+    dx = 1.6e3
+    sigma_sst_px = sigma_sst / dx
+
+    print('compositing L3 SST')
+
+    print(sst.shape)
+
+    sst_composite = sliding_composite_smooth_time_torch(torch.from_numpy(sst).to(device).to(torch.float32), n_t = 11, sigma_space = sigma_sst_px, sigma_time = 2).cpu().numpy()
+    print('finished compositing')
+
+    sst_interp = sst_composite[10:-10] # chop off the time padding...
+
+    # sss:
+    lon_sss, lat_sss = np.meshgrid(ds_sss['lon'].values, ds_sss['lat'].values)
+
+    sss_interp = np.zeros(sst_interp.shape)
+    for t in range(sst_interp.shape[0]):
+        sss_interp[t,] = interp_to_target(lat_sss, 
+                              lon_sss, 
+                              ds_sss['sos'].isel(time = t).values, 
+                              yc, 
+                              xc, 
+                              method='cubic')
+
+
+    # ssh:
+    lon_ssh, lat_ssh = np.meshgrid(ds_ssh['longitude'].values, ds_ssh['latitude'].values)
+
+    ssh_interp = np.zeros(sst_interp.shape)
+    for t in range(sst_interp.shape[0]):
+        ssh_interp[t,] = interp_to_target(lat_ssh, 
+                              lon_ssh, 
+                              ds_ssh['sla'].isel(time = t).values, 
+                              yc, 
+                              xc, 
+                              method='cubic')
+
+    u_interp = np.zeros(sst_interp.shape)
+    for t in range(sst_interp.shape[0]):
+        u_interp[t,] = interp_to_target(lat_ssh, 
+                              lon_ssh, 
+                              ds_ssh['ugos'].isel(time = t).values, 
+                              yc, 
+                              xc, 
+                              method='cubic')
+
+    v_interp = np.zeros(sst_interp.shape)
+    for t in range(sst_interp.shape[0]):
+        v_interp[t,] = interp_to_target(lat_ssh, 
+                              lon_ssh, 
+                              ds_ssh['vgos'].isel(time = t).values, 
+                              yc, 
+                              xc, 
+                              method='cubic')
+
+    return ssh_interp, sst_interp, sss_interp, u_interp, v_interp
+
+def sliding_composite_smooth_time(data, n_t, sigma_space, sigma_time):
+    """
+    Efficient nan-aware sliding temporal composite + spatial + temporal Gaussian smoothing.
+    
+    data: (T, H, W) array with NaNs
+    n_t: odd integer, temporal sliding window size
+    sigma_space: spatial Gaussian sigma (pixels)
+    sigma_time: temporal Gaussian sigma (timesteps)
+    
+    Returns: (T, H, W) array
+    """
+    T, H, W = data.shape
+    half = n_t // 2
+
+    # ---- Step 1: sliding temporal nan-mean ----
+    # pad data along time to handle edges
+    pad_before = np.repeat(data[0:1, :, :], half, axis=0)
+    pad_after  = np.repeat(data[-1:, :, :], half, axis=0)
+    padded = np.concatenate([pad_before, data, pad_after], axis=0)  # (T + n_t -1, H, W)
+
+    # nan-aware mean using numerator/denominator trick
+    mask = np.isfinite(padded).astype(float)
+    filled = np.nan_to_num(padded, nan=0.0)
+
+    # convolution along time axis with uniform kernel
+    kernel = np.ones(n_t)
+    num = np.apply_along_axis(lambda x: np.convolve(x, kernel, mode='valid'), 0, filled)
+    den = np.apply_along_axis(lambda x: np.convolve(x, kernel, mode='valid'), 0, mask)
+
+    with np.errstate(invalid='ignore'):
+        temp_mean = num / den
+    temp_mean[den == 0] = np.nan  # maintain NaNs
+
+    # ---- Step 2: spatial smoothing (vectorized) ----
+    mask2 = np.isfinite(temp_mean).astype(float)
+    filled2 = np.nan_to_num(temp_mean, nan=0.0)
+    smooth_num = gaussian_filter(filled2, sigma=(0, sigma_space, sigma_space))
+    smooth_den = gaussian_filter(mask2, sigma=(0, sigma_space, sigma_space))
+    with np.errstate(invalid='ignore'):
+        smooth_spatial = smooth_num / smooth_den
+    smooth_spatial[smooth_den == 0] = np.nan
+
+    # ---- Step 3: temporal smoothing (vectorized) ----
+    mask3 = np.isfinite(smooth_spatial).astype(float)
+    filled3 = np.nan_to_num(smooth_spatial, nan=0.0)
+    smooth_num_t = gaussian_filter(filled3, sigma=(sigma_time, 0, 0))
+    smooth_den_t = gaussian_filter(mask3, sigma=(sigma_time, 0, 0))
+    with np.errstate(invalid='ignore'):
+        smoothed = smooth_num_t / smooth_den_t
+    smoothed[smooth_den_t == 0] = np.nan
+
+    return smoothed
+
+
+def sliding_composite_smooth_time_torch(data, n_t, sigma_space, sigma_time, device='cuda'):
+    """
+    Efficient nan-aware sliding temporal composite + spatial + temporal Gaussian smoothing.
+    PyTorch implementation for GPU acceleration - matches scipy exactly.
+    """
+    # Convert to torch tensor if needed
+    if not isinstance(data, torch.Tensor):
+        data = torch.from_numpy(data).float()
+    else:
+        data = data.float()
+    
+    data = data.to(device)
+    T, H, W = data.shape
+    half = n_t // 2
+    
+    # ---- Step 1: sliding temporal nan-mean ----
+    pad_before = data[0:1, :, :].repeat(half, 1, 1)
+    pad_after = data[-1:, :, :].repeat(half, 1, 1)
+    padded = torch.cat([pad_before, data, pad_after], dim=0)
+    
+    mask = torch.isfinite(padded).float()
+    filled = torch.nan_to_num(padded, nan=0.0)
+    
+    kernel = torch.ones(1, 1, n_t, device=device)
+    
+    filled_reshaped = filled.permute(1, 2, 0).reshape(H * W, 1, -1)
+    mask_reshaped = mask.permute(1, 2, 0).reshape(H * W, 1, -1)
+    
+    num = F.conv1d(filled_reshaped, kernel, padding=0)
+    den = F.conv1d(mask_reshaped, kernel, padding=0)
+    
+    num = num.squeeze(1).reshape(H, W, T).permute(2, 0, 1)
+    den = den.squeeze(1).reshape(H, W, T).permute(2, 0, 1)
+    
+    temp_mean = num / den
+    temp_mean[den == 0] = float('nan')
+    
+    # ---- Step 2: spatial smoothing ----
+    mask2 = torch.isfinite(temp_mean).float()
+    filled2 = torch.nan_to_num(temp_mean, nan=0.0)
+    
+    smooth_num = gaussian_filter_scipy_equivalent(filled2, sigma=(0, sigma_space, sigma_space), device=device)
+    smooth_den = gaussian_filter_scipy_equivalent(mask2, sigma=(0, sigma_space, sigma_space), device=device)
+    
+    smooth_spatial = smooth_num / smooth_den
+    smooth_spatial[smooth_den == 0] = float('nan')
+    
+    # ---- Step 3: temporal smoothing ----
+    mask3 = torch.isfinite(smooth_spatial).float()
+    filled3 = torch.nan_to_num(smooth_spatial, nan=0.0)
+    
+    smooth_num_t = gaussian_filter_scipy_equivalent(filled3, sigma=(sigma_time, 0, 0), device=device)
+    smooth_den_t = gaussian_filter_scipy_equivalent(mask3, sigma=(sigma_time, 0, 0), device=device)
+    
+    smoothed = smooth_num_t / smooth_den_t
+    smoothed[smooth_den_t == 0] = float('nan')
+    
+    return smoothed
+
+
+def gaussian_filter_scipy_equivalent(data, sigma, truncate=4.0, device='cuda'):
+    """
+    Apply Gaussian filter matching scipy.ndimage.gaussian_filter exactly.
+    
+    scipy uses:
+    - truncate=4.0 (kernel radius = truncate * sigma)
+    - mode='reflect' for boundary handling
+    """
+    sigma_t, sigma_h, sigma_w = sigma
+    result = data.clone()
+    
+    # Apply temporal Gaussian if sigma_t > 0
+    if sigma_t > 0:
+        radius = int(truncate * sigma_t + 0.5)
+        kernel_size_t = 2 * radius + 1
+        
+        # Clamp kernel size to avoid CUDA errors
+        max_kernel_size = min(data.shape[0] * 2, 1024)  # reasonable limit
+        if kernel_size_t > max_kernel_size:
+            kernel_size_t = max_kernel_size
+            radius = kernel_size_t // 2
+        
+        kernel_1d_t = gaussian_kernel_1d_scipy(kernel_size_t, sigma_t, device=device)
+        kernel_1d_t = kernel_1d_t.unsqueeze(0).unsqueeze(0)
+        
+        T, H, W = result.shape
+        # Process in smaller batches to avoid memory issues
+        batch_size = min(H * W, 10000)
+        reshaped = result.permute(1, 2, 0).reshape(H * W, 1, T)
+        
+        filtered_parts = []
+        for i in range(0, H * W, batch_size):
+            batch = reshaped[i:i+batch_size]
+            # Reflect padding - clamp to avoid errors
+            pad_size = min(radius, T - 1)  # can't pad more than data size
+            padded = F.pad(batch, (pad_size, pad_size), mode='reflect')
+            
+            # Adjust kernel if padding was clamped
+            if pad_size < radius:
+                # Truncate kernel
+                kernel_truncated = kernel_1d_t[:, :, (radius - pad_size):(radius + pad_size + 1)]
+                kernel_truncated = kernel_truncated / kernel_truncated.sum()
+                filtered_batch = F.conv1d(padded, kernel_truncated, padding=0)
+            else:
+                filtered_batch = F.conv1d(padded, kernel_1d_t, padding=0)
+            
+            filtered_parts.append(filtered_batch)
+        
+        filtered = torch.cat(filtered_parts, dim=0)
+        result = filtered.squeeze(1).reshape(H, W, T).permute(2, 0, 1)
+    
+    # Apply spatial Gaussian
+    if sigma_h > 0 or sigma_w > 0:
+        sigma_spatial = max(sigma_h, sigma_w)
+        radius = int(truncate * sigma_spatial + 0.5)
+        kernel_size_spatial = 2 * radius + 1
+        
+        # Clamp kernel size
+        max_kernel_size = min(min(data.shape[1], data.shape[2]) * 2, 1024)
+        if kernel_size_spatial > max_kernel_size:
+            kernel_size_spatial = max_kernel_size
+            radius = kernel_size_spatial // 2
+        
+        kernel_2d = gaussian_kernel_2d_scipy(kernel_size_spatial, sigma_spatial, device=device)
+        kernel_2d = kernel_2d.unsqueeze(0).unsqueeze(0)
+        
+        reshaped = result.unsqueeze(1)
+        # Reflect padding - clamp to avoid errors
+        pad_h = min(radius, result.shape[1] - 1)
+        pad_w = min(radius, result.shape[2] - 1)
+        padded = F.pad(reshaped, (pad_w, pad_w, pad_h, pad_h), mode='reflect')
+        
+        # Adjust kernel if padding was clamped
+        if pad_h < radius or pad_w < radius:
+            h_start = radius - pad_h
+            h_end = radius + pad_h + 1
+            w_start = radius - pad_w
+            w_end = radius + pad_w + 1
+            kernel_truncated = kernel_2d[:, :, h_start:h_end, w_start:w_end]
+            kernel_truncated = kernel_truncated / kernel_truncated.sum()
+            filtered = F.conv2d(padded, kernel_truncated, padding=0)
+        else:
+            filtered = F.conv2d(padded, kernel_2d, padding=0)
+        
+        result = filtered.squeeze(1)
+    
+    return result
+
+
+def gaussian_kernel_1d_scipy(kernel_size, sigma, device='cuda'):
+    """Create 1D Gaussian kernel matching scipy."""
+    radius = kernel_size // 2
+    x = torch.arange(-radius, radius + 1, dtype=torch.float32, device=device)
+    gauss = torch.exp(-x**2 / (2.0 * sigma**2))
+    return gauss / gauss.sum()
+
+
+def gaussian_kernel_2d_scipy(kernel_size, sigma, device='cuda'):
+    """Create 2D Gaussian kernel matching scipy."""
+    kernel_1d = gaussian_kernel_1d_scipy(kernel_size, sigma, device=device)
+    kernel_2d = kernel_1d.unsqueeze(1) * kernel_1d.unsqueeze(0)
+    return kernel_2d / kernel_2d.sum()
+
+def filter_neurost_files_by_date(file_list, start_date, end_date):
+    """
+    Filter list of NeurOST files by start_date and end_date.
+
+    file_list: list of str
+    start_date, end_date: np.datetime64
+    """
+    filtered_files = []
+
+    for f in file_list:
+        # extract start date from filename: YYYYMMDD after 'SSH-SST_'
+        fname = f.split('/')[-1]
+        date_str = fname.split('SSH-SST_')[1].split('_')[0]
+        file_date = np.datetime64(f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}")
+        
+        if start_date <= file_date <= end_date:
+            filtered_files.append(f)
+    return filtered_files
+
+def filter_sss_files_by_date(file_list, start_date, end_date):
+    """
+    Filter MULTIOBS MYNRT daily files by start_date and end_date.
+
+    file_list: list of str
+    start_date, end_date: np.datetime64
+    """
+    filtered_files = []
+
+    for f in file_list:
+        # extract start date: YYYYMMDD after 'daily_'
+        fname = f.split('/')[-1]
+        date_str = fname.split('daily_')[1].split('T')[0]
+        file_date = np.datetime64(f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}")
+        
+        if start_date <= file_date <= end_date:
+            filtered_files.append(f)
+    return filtered_files

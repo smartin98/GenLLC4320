@@ -1,6 +1,7 @@
 import numpy as np
 import xarray as xr
 import zarr
+import os
 
 from src.dataloaders import *
 from src.models import *
@@ -28,6 +29,22 @@ def vorticity(u,v):
     return np.gradient(v)[1] - np.gradient(u)[0]
 
 from physicsnemo.distributed import DistributedManager
+
+def set_ensemble_seed(base_seed, member, device):
+    if torch.distributed.get_rank() == 0:
+        seed = (base_seed + member * 10007) % (2**63 - 1)
+    else:
+        seed = 0
+
+    seed = torch.tensor(seed, device=device)
+    torch.distributed.broadcast(seed, src=0)
+
+    seed = int(seed.item())
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+
+    return seed
 
 def second_of_day(dt_array: np.ndarray) -> np.ndarray:
     """Return fractional seconds since midnight for each datetime64[ns]."""
@@ -106,40 +123,57 @@ def preprocess_patch_debug(t,i,j,fftw_filter,ds_surf,ds_uv, ds_fluxes, ds_SI, si
 
 def main() -> None:
     # Initialize distributed environment for training
+    N_ENSEMBLE = 1
+    BASE_SEED = 123456
+    
     DistributedManager.initialize()
     dist = DistributedManager()
     device = dist.device
 
-    seed = 12345
+    if dist.rank == 0:
+        seed = torch.seed() % (2**63 - 1)
+    else:
+        seed = 0
+    
+    seed = torch.tensor(seed, device=device)
+    torch.distributed.broadcast(seed, src=0)
+    
+    seed = int(seed.item())
+    
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
 
     # Define inference domain
-    i0, j0, t0 = 300, 500, 500  # Starting indices
+    i0, j0, t0 = 300, 550, 500 # Starting indices
+
+    save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}_adaptive_corrs_uvguidance_gamma0.5'
+    os.makedirs(save_dir, exist_ok = True)
     
     t = 5
     h = 256
     w = 256
     s_t = 1
-    s_h = 96
-    s_w = 96
+    s_h = 192#96
+    s_w = 192#96
 
     # L4 obs operator coarse-graining scales...
     sigma_ssh = 30e3
     sigma_sst = 15e3
     sigma_sss = 30e3
+    sigma_uv = 100e3
     dx = 1.6e3
     sigma_ssh_px = sigma_ssh / dx
     sigma_sst_px = sigma_sst / dx
     sigma_sss_px = sigma_sss / dx
+    sigma_uv_px = sigma_uv / dx
     
-    B, C, T, H, W = 1, 5, 10, 400, 400
+    B, C, T, H, W = 1, 5, 6, 836, 836
     
     
     # Temporal coarsening window used in preprocessing
     t_mean_window = 12  # 12-hourly averaging
 
-    coarse_trim = 24
+    coarse_trim = 1
 
     if dist.rank == 0:
     
@@ -154,14 +188,14 @@ def main() -> None:
         # Load datasets
         train = False
         if train:
-            time_sel   = dict(time=slice('2011-11-14', None))
+            time_sel = dict(time=slice('2011-11-14', None))
         else:
-            time_sel   = dict(time=slice(None, '2011-11-14'))
+            time_sel = dict(time=slice(None, '2011-11-14'))
         
         ds_surf = xr.open_zarr('input_data/agulhas_llc_ssh_sst_sss_taux_tauy.zarr').sel(**time_sel)
-        ds_uv   = xr.open_zarr('input_data/agulhas_llc_uv15m.zarr').sel(**time_sel)
-        ds_fluxes   = xr.open_zarr('input_data/agulhas_llc_fluxes.zarr').sel(**time_sel)
-        ds_SI   = xr.open_zarr('input_data/agulhas_llc_SIarea.zarr').sel(**time_sel)
+        ds_uv = xr.open_zarr('input_data/agulhas_llc_uv15m.zarr').sel(**time_sel)
+        ds_fluxes = xr.open_zarr('input_data/agulhas_llc_fluxes.zarr').sel(**time_sel)
+        ds_SI = xr.open_zarr('input_data/agulhas_llc_SIarea.zarr').sel(**time_sel)
         
         # Extract conditionings
         conditionings, theta_means, salt_means, doy, sod = extract_conditionings(
@@ -235,7 +269,7 @@ def main() -> None:
     
         index = SWOTSpatialIndex.load('/nobackup/samart18/SwotDB/swot_index_L3_LR_SSH_EXPERT_2.0')
         
-        mask = fetch_l3_obs(ds_patch, swot_idx=index)
+        mask = fetch_l3_obs(ds_patch['time'].values, ds_patch['XC'].values, ds_patch['YC'].values, swot_idx=index)
     
         mask = mask[np.newaxis,].astype('bool')
     
@@ -257,19 +291,16 @@ def main() -> None:
         x_star = x_star - x_background
         y = (y - x_background) * (torch.from_numpy(mask))
     
-        y_coarse = temporal_mean_and_gaussian(x_star, n_t = 5, sigmas = [sigma_ssh_px, sigma_sst_px, sigma_sss_px, None, None]).contiguous() #downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'mean', temporal_mode = 'window', keep_resolution = True)
-        # std_coarse = downsample_btchw(x_star, N = coarse_downsample, M = 5, mode = 'std', temporal_mode = 'window', keep_resolution = True) * 10
+        y_coarse = temporal_mean_and_gaussian(x_star, n_t = 5, sigmas = [sigma_ssh_px, sigma_sst_px, sigma_sss_px, sigma_uv_px, sigma_uv_px]).contiguous() 
         std_coarse = torch.ones_like(y_coarse) * 0.5
-        # provide only coarse SST and SSS...
-        # y_coarse[:,:,0] = 0 # SSH
-        y_coarse[:,:,3] = 0 # U
-        y_coarse[:,:,4] = 0 # V
+        # provide only coarse SSH, SST and SSS...
+        # y_coarse[:,:,3] = 0 # U
+        # y_coarse[:,:,4] = 0 # V
     
-        # remove outer border from the coarse obs...
-        y_coarse[:,:,:,:coarse_trim] = 0
-        y_coarse[:,:,:,-coarse_trim:] = 0
-        y_coarse[:,:,:,:,:coarse_trim] = 0
-        y_coarse[:,:,:,:,-coarse_trim:] = 0
+        ##############
+        # HACK: DUPLICATING L3 SST OBS BETWEEN TIME STEPS
+        ##############
+        # y[:,1::2,1,] = y[:,::2,1,]
 
         doy = day_of_year(ds_patch['time'].isel(time=slice(0,T)).values)
         sod = second_of_day(ds_patch['time'].isel(time=slice(0,T)).values)
@@ -314,8 +345,8 @@ def main() -> None:
     torch.distributed.broadcast(lon, src=0)
     torch.distributed.broadcast(conditionings, src=0)
 
-    eta = 1e-3
-    gamma = 1e-1
+    eta = 1e-4 #1e-3
+    gamma = 5e-1
 
     #MoE
     n = 5750016
@@ -352,9 +383,10 @@ def main() -> None:
             s_h = s_h,
             s_w = s_w,
             batch_per_gpu = 1,
-            coarse_sigmas = [sigma_ssh_px, sigma_sst_px, sigma_sss_px, None, None],
+            coarse_sigmas = [sigma_ssh_px, sigma_sst_px, sigma_sss_px, sigma_uv_px, sigma_uv_px],
             y_coarse = y_coarse.to(device),
             std_coarse = std_coarse.to(device),
+            coarse_trim = coarse_trim,
         )
     
     
@@ -364,29 +396,106 @@ def main() -> None:
         eta = eta,
         alpha = 'cos'
     ).to(device)
-    
-    
 
-    x = sde.sample((), 
-                   steps=96,#96, 
-                   corrections=3,#3, 
-                   tau=0.1, 
-                   day_of_year = doy.to(device),
-                   second_of_day = sod.to(device),
-                   lon = lon.to(device),
-                   condition=None,
-                   class_labels=conditionings.to(device),
-                   force_fp32=False,
-                   world_size = dist.world_size,
-                   rank = dist.rank,
-                  ).cpu().numpy()
 
-    if dist.rank == 0:
-        np.save('osse_pred.npy', x)
-        np.save('osse_truth.npy', x_star.cpu().numpy())
-        np.save('osse_obs.npy', y.cpu().numpy())
-        np.save('osse_obs_coarse.npy', y_coarse.cpu().numpy())
-        
+    for m in range(N_ENSEMBLE):
+
+        seed = set_ensemble_seed(BASE_SEED, m, device)
+    
+        if dist.rank == 0:
+            print(f"Running ensemble member {m} (seed={seed})")
+    
+        torch.distributed.barrier()
+    
+        x = sde.sample(
+            (),
+            steps=96,
+            corrections=3,
+            tau=0.1,
+            day_of_year=doy.to(device),
+            second_of_day=sod.to(device),
+            lon=lon.to(device),
+            condition=None,
+            class_labels=conditionings.to(device),
+            force_fp32=False,
+            world_size=dist.world_size,
+            rank=dist.rank,
+        ).cpu().numpy()
+
+    
+        torch.distributed.barrier()
+    
+        if dist.rank == 0:
+            x_output = x + x_background.cpu().numpy() # add back in background fields
+            x_output[:,:,0] = x_output[:,:,0] * normalisations['Eta_subinertial']['std']
+            x_output[:,:,1] = x_output[:,:,1] * normalisations['Theta']['std']
+            x_output[:,:,2] = x_output[:,:,2] * normalisations['Salt']['std']
+            x_output[:,:,3] = x_output[:,:,3] * normalisations['U_subinertial']['std']
+            x_output[:,:,4] = x_output[:,:,4] * normalisations['V_subinertial']['std']
+    
+            x_star_output = x_star.cpu().numpy() + x_background.cpu().numpy() # add back in background fields
+            x_star_output[:,:,0] = x_star_output[:,:,0] * normalisations['Eta_subinertial']['std']
+            x_star_output[:,:,1] = x_star_output[:,:,1] * normalisations['Theta']['std']
+            x_star_output[:,:,2] = x_star_output[:,:,2] * normalisations['Salt']['std']
+            x_star_output[:,:,3] = x_star_output[:,:,3] * normalisations['U_subinertial']['std']
+            x_star_output[:,:,4] = x_star_output[:,:,4] * normalisations['V_subinertial']['std']
+    
+            y_output = y.cpu().numpy()
+            y_output[y_output == 0] = np.nan
+            y_output = y_output + x_background.cpu().numpy() # add back in background fields
+            y_output[:,:,0] = y_output[:,:,0] * normalisations['Eta_subinertial']['std']
+            y_output[:,:,1] = y_output[:,:,1] * normalisations['Theta']['std']
+            y_output[:,:,2] = y_output[:,:,2] * normalisations['Salt']['std']
+            y_output[:,:,3] = y_output[:,:,3] * normalisations['U_subinertial']['std']
+            y_output[:,:,4] = y_output[:,:,4] * normalisations['V_subinertial']['std']
+    
+            y_coarse_output = y_coarse.cpu().numpy()
+            y_coarse_output[y_coarse_output == 0] = np.nan
+            y_coarse_output = y_coarse_output + x_background.cpu().numpy() # add back in background fields
+            y_coarse_output[:,:,0] = y_coarse_output[:,:,0] * normalisations['Eta_subinertial']['std']
+            y_coarse_output[:,:,1] = y_coarse_output[:,:,1] * normalisations['Theta']['std']
+            y_coarse_output[:,:,2] = y_coarse_output[:,:,2] * normalisations['Salt']['std']
+            y_coarse_output[:,:,3] = y_coarse_output[:,:,3] * normalisations['U_subinertial']['std']
+            y_coarse_output[:,:,4] = y_coarse_output[:,:,4] * normalisations['V_subinertial']['std']
+    
+            # x_output = np.swapaxes(x_output, -1, -2)
+            # x_star_output = np.swapaxes(x_star_output, -1, -2)
+            # y_output = np.swapaxes(y_output, -1, -2)
+            # y_coarse_output = np.swapaxes(y_coarse_output, -1, -2)
+    
+            ds_output = xr.Dataset(coords=ds_patch.coords)
+            ds_output['Pred_Eta_subinertial'] = (('time', 'j', 'i'), x_output[0,:,0,])
+            ds_output['Pred_Theta'] = (('time', 'j', 'i'), x_output[0,:,1,])
+            ds_output['Pred_Salt'] = (('time', 'j', 'i'), x_output[0,:,2,])
+            ds_output['Pred_U_subinertial'] = (('time', 'j', 'i'), x_output[0,:,3,])
+            ds_output['Pred_V_subinertial'] = (('time', 'j', 'i'), x_output[0,:,4,])
+    
+            ds_output['True_Eta_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,0,])
+            ds_output['True_Theta'] = (('time', 'j', 'i'), x_star_output[0,:,1,])
+            ds_output['True_Salt'] = (('time', 'j', 'i'), x_star_output[0,:,2,])
+            ds_output['True_U_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,3,])
+            ds_output['True_V_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,4,])
+    
+            ds_output['ObsL3_Eta_subinertial'] = (('time', 'j', 'i'), y_output[0,:,0,])
+            ds_output['ObsL3_Theta'] = (('time', 'j', 'i'), y_output[0,:,1,])
+            ds_output['ObsL3_Salt'] = (('time', 'j', 'i'), y_output[0,:,2,])
+            ds_output['ObsL3_U_subinertial'] = (('time', 'j', 'i'), y_output[0,:,3,])
+            ds_output['ObsL3_V_subinertial'] = (('time', 'j', 'i'), y_output[0,:,4,])
+    
+            ds_output['ObsL4_Eta_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,0,])
+            ds_output['ObsL4_Theta'] = (('time', 'j', 'i'), y_coarse_output[0,:,1,])
+            ds_output['ObsL4_Salt'] = (('time', 'j', 'i'), y_coarse_output[0,:,2,])
+            ds_output['ObsL4_U_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,3,])
+            ds_output['ObsL4_V_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,4,])
+            path = os.path.join(save_dir, f"osse_pred_ens{m:03d}.nc")
+
+            try: 
+                os.remove(path)
+            except FileNotFoundError: 
+                pass
+            ds_output.to_netcdf(path, mode = 'w')
+    
+        torch.distributed.barrier()
 
 if __name__ == "__main__":
     main()

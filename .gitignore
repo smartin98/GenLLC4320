@@ -12,6 +12,8 @@ core*
 *.gif
 *.ipynb
 tensorboard/
+osse_preds*
+*.png
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
