@@ -9,8 +9,8 @@ import torch
 import torch.nn.functional as F
 import pandas as pd
 from scipy.spatial import cKDTree
-from scipy.interpolate import griddata
-from scipy.ndimage import gaussian_filter
+from scipy.interpolate import griddata, RegularGridInterpolator
+from scipy.ndimage import gaussian_filter, generic_filter
 import os
 from pathlib import Path
 import re
@@ -536,6 +536,93 @@ def fetch_l3_sst(time, xc, yc, sst_path='/nobackup/samart18/L3_SST/l3s_leo_dy_st
 
     return sst_total
 
+
+def filter_seviri_files_by_date(file_list, start_date, end_date):
+    """
+    Filter list of NeurOST files by start_date and end_date.
+
+    file_list: list of str
+    start_date, end_date: np.datetime64
+    """
+    filtered_files = []
+
+    for f in file_list:
+        # extract start date from filename: YYYYMMDD after 'SSH-SST_'
+        fname = f.split('/')[-1]
+        date_str = fname[:8]
+        file_date = np.datetime64(f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}")
+        
+        if start_date <= file_date <= end_date:
+            filtered_files.append(f)
+    return filtered_files
+
+def fetch_l3_sst_seviri(time, xc, yc, sst_path='/nobackup/samart18/GenLLC4320/input_data/seviri_geostationary/', obs_year = None):
+    
+    if obs_year is not None:
+        time = override_year(time, obs_year)
+
+    sst_files = glob(sst_path + '*.nc')
+    sst_files = filter_seviri_files_by_date(sst_files, time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D'))
+
+    ds_sst = xr.open_mfdataset(sorted(sst_files), decode_timedelta = True)
+
+    buffer = 0.1
+    lat_min = np.min(yc) - buffer
+    lat_max = np.max(yc) + buffer
+    lon_min = np.min(xc) - buffer
+    lon_max = np.max(xc) + buffer
+
+
+    ds_sst = ds_sst.sel(lon = slice(lon_min, lon_max), lat = slice(lat_min, lat_max))
+
+    sst_lon = ds_sst['lon'].values
+    sst_lat = ds_sst['lat'].values
+
+    sst_lon, sst_lat = np.meshgrid(sst_lon, sst_lat)
+
+    min_obs = 2  # Minimum number of non-NaN observations required
+
+    sst_total = np.zeros((time.shape[0],xc.shape[0], xc.shape[1]))
+    
+    for t in range(time.shape[0]):
+        sst = ds_sst['sea_surface_temperature'].sel(time=slice(time[t] - np.timedelta64(6, 'h'), time[t] + np.timedelta64(6, 'h'))).values
+        
+        # Create a copy to track which values to invalidate
+        sst_filtered = sst.copy()
+        
+        # Set to NaN if any spatial neighbor is NaN
+        for i in range(sst_filtered.shape[0]):
+            nan_expanded = np.isnan(sst_filtered[i]).copy()
+            
+            # Check all 4 neighbors and mark center point if any neighbor is NaN
+            has_nan_neighbor = np.zeros_like(nan_expanded, dtype=bool)
+            has_nan_neighbor[1:, :] |= nan_expanded[:-1, :]   # Check above
+            has_nan_neighbor[:-1, :] |= nan_expanded[1:, :]   # Check below
+            has_nan_neighbor[:, 1:] |= nan_expanded[:, :-1]   # Check left
+            has_nan_neighbor[:, :-1] |= nan_expanded[:, 1:]   # Check right
+            has_nan_neighbor[1:, 1:] |= nan_expanded[:-1, :-1]   # Check top-left
+            has_nan_neighbor[1:, :-1] |= nan_expanded[:-1, 1:]   # Check top-right
+            has_nan_neighbor[:-1, 1:] |= nan_expanded[1:, :-1]   # Check bottom-left
+            has_nan_neighbor[:-1, :-1] |= nan_expanded[1:, 1:]   # Check bottom-right
+            
+            sst_filtered[i][has_nan_neighbor] = np.nan
+        
+        # Count non-NaN observations along time axis
+        valid_count = np.sum(~np.isnan(sst_filtered), axis=0)
+        
+        # Compute mean
+        sst_mean = np.nanmean(sst_filtered, axis=0)
+        
+        # Mask locations with insufficient observations
+        sst_mean[valid_count < min_obs] = np.nan
+        
+        # Interpolate to target grid
+        sst_interp = upsample_then_regrid(sst_lat, sst_lon, sst_mean, yc, xc)
+        sst_total[t,] = sst_interp
+
+    return sst_total
+
+
 # depricated... now replaced with actual nadir SSH obs.
 def random_tracks_mask(
     ny, nx,
@@ -630,7 +717,7 @@ def fetch_l3_obs(time, xc, yc, swot_idx = None, obs_year = 2024, modalities = ['
         vals.append(obs_out)
 
     if 'sst' in modalities:
-        sst = fetch_l3_sst(time,xc,yc,obs_year = obs_year)
+        sst = fetch_l3_sst_seviri(time,xc,yc,obs_year = obs_year)
         mask = sst.copy()
         mask[mask == 0] = np.nan
         mask[~np.isnan(mask)] = 1
@@ -1195,3 +1282,88 @@ def filter_sss_files_by_date(file_list, start_date, end_date):
         if start_date <= file_date <= end_date:
             filtered_files.append(f)
     return filtered_files
+
+
+def nanmean_filter(values):
+    """Local mean ignoring NaNs"""
+    valid = values[~np.isnan(values)]
+    return np.mean(valid) if len(valid) > 0 else np.nan
+
+def upsample_then_regrid(src_lat, src_lon, src_data, dst_lat, dst_lon, upsample_factor=4, smooth_size=2):
+    """
+    Smooth, upsample regular grid, then regrid to irregular grid.
+    
+    Parameters:
+    -----------
+    src_lat : 2D array
+        Source latitude coordinates (regular grid)
+    src_lon : 2D array
+        Source longitude coordinates (regular grid)
+    src_data : 2D array
+        Source data on regular grid (can contain NaNs)
+    dst_lat : 2D array
+        Destination latitude coordinates (irregular grid)
+    dst_lon : 2D array
+        Destination longitude coordinates (irregular grid)
+    upsample_factor : int
+        Factor to upsample regular grid (default: 4)
+    smooth_size : int
+        Size of smoothing window (default: 3, set to 1 for no smoothing)
+    
+    Returns:
+    --------
+    2D array
+        Interpolated data on destination grid
+    """
+    # Extract 1D coordinates from 2D arrays
+    src_lat_1d = src_lat[:, 0]
+    src_lon_1d = src_lon[0, :]
+    
+    # Ensure coordinates are sorted
+    if src_lat_1d[0] > src_lat_1d[-1]:
+        src_lat_1d = src_lat_1d[::-1]
+        src_data = src_data[::-1, :]
+    
+    if src_lon_1d[0] > src_lon_1d[-1]:
+        src_lon_1d = src_lon_1d[::-1]
+        src_data = src_data[:, ::-1]
+    
+    # Apply NaN-aware smoothing on regular grid
+    if smooth_size > 1:
+        src_data_smooth = generic_filter(src_data, nanmean_filter, size=smooth_size, mode='constant', cval=np.nan)
+    else:
+        src_data_smooth = src_data
+    
+    # Create fine regular grid
+    lat_fine = np.linspace(src_lat_1d.min(), src_lat_1d.max(), src_lat_1d.size * upsample_factor)
+    lon_fine = np.linspace(src_lon_1d.min(), src_lon_1d.max(), src_lon_1d.size * upsample_factor)
+    
+    # Linear interpolation on regular grid
+    interp_fine = RegularGridInterpolator(
+        (src_lat_1d, src_lon_1d), 
+        src_data_smooth,
+        method='linear',
+        bounds_error=False,
+        fill_value=np.nan
+    )
+    
+    # Create meshgrid for upsampled points
+    lat_fine_2d, lon_fine_2d = np.meshgrid(lat_fine, lon_fine, indexing='ij')
+    fine_points = np.column_stack([lat_fine_2d.ravel(), lon_fine_2d.ravel()])
+    
+    # Upsample to fine regular grid
+    sst_upsampled = interp_fine(fine_points).reshape(lat_fine.size, lon_fine.size)
+    
+    # Regrid fine regular -> irregular with linear
+    interp_to_dst = RegularGridInterpolator(
+        (lat_fine, lon_fine), 
+        sst_upsampled,
+        method='linear',
+        bounds_error=False,
+        fill_value=np.nan
+    )
+    
+    dst_points = np.column_stack([dst_lat.ravel(), dst_lon.ravel()])
+    result = interp_to_dst(dst_points).reshape(dst_lat.shape)
+    
+    return result

@@ -105,8 +105,8 @@ def main() -> None:
     start_date = np.datetime64('2024-10-04T06:00:00.000000000')
 
     # Define inference domain
-    # i0, j0, t0 = 300, 550, 500  # Starting indices
-    i0, j0, t0 = 0, 550 + 836//4 + 50, 500 # Starting indices
+    i0, j0, t0 = 300, 550, 500  # Starting indices
+    # i0, j0, t0 = 0, 580 + 836//4, 500 # Starting indices
 
     # save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}'
     # os.makedirs(save_dir, exist_ok = True)
@@ -129,8 +129,8 @@ def main() -> None:
     sigma_sss_px = sigma_sss / dx
     sigma_uv_px = sigma_uv / dx
     
-    # B, C, T, H, W = 1, 5, 10, 836, 836
-    B, C, T, H, W = 1, 5, 10, 1800, 3 * 836//4
+    B, C, T, H, W = 1, 5, 10, 836, 836
+    # B, C, T, H, W = 1, 5, 10, 1800, 3 * 836//4
     
     
     # Temporal coarsening window used in preprocessing
@@ -203,20 +203,6 @@ def main() -> None:
         if salt_channel_idx is not None:
             patch_means[:, :, salt_channel_idx] = salt_means
     
-        size   = H
-        t_size = (T+1)//2 * 24  # timesteps per patch
-        
-        dt     = (ds_surf['Eta'].time[1] - ds_surf['Eta'].time[0]).dt.total_seconds().item()
-        om     = 2 * np.pi / 86461
-        f      = float(2 * om * np.sin(np.deg2rad(ds_surf['YC'].mean())))
-        f_cutoff = np.abs(f) / (1.1 * 2 * np.pi)
-    
-        threads = max(1, os.cpu_count() // dist.world_size)
-        
-        fftw_filter = FFTWLowpassFilter(
-            shape=(3 * t_size, size, size),
-            dt=dt, f_cutoff=f_cutoff, threads=threads
-        )
         ds_patch = setup_patch_coords(start_date,i0,j0,ds_surf, H = H, W = W, T = T)
     
         index = SWOTSpatialIndex.load('/nobackup/samart18/SwotDB/swot_index_L3_LR_SSH_EXPERT_2.0')
@@ -388,7 +374,7 @@ def main() -> None:
             (),
             steps=96,
             corrections=3,
-            tau=0.1,
+            tau=0.3,
             day_of_year=doy.to(device),
             second_of_day=sod.to(device),
             lon=lon.to(device),
@@ -438,11 +424,11 @@ def main() -> None:
             ds_output['Pred_U_subinertial'] = (('time', 'j', 'i'), x_output[0,:,3,])
             ds_output['Pred_V_subinertial'] = (('time', 'j', 'i'), x_output[0,:,4,])
     
-            ds_output['True_Eta_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,0,])
-            ds_output['True_Theta'] = (('time', 'j', 'i'), x_star_output[0,:,1,])
-            ds_output['True_Salt'] = (('time', 'j', 'i'), x_star_output[0,:,2,])
-            ds_output['True_U_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,3,])
-            ds_output['True_V_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,4,])
+#            ds_output['True_Eta_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,0,])
+#            ds_output['True_Theta'] = (('time', 'j', 'i'), x_star_output[0,:,1,])
+#            ds_output['True_Salt'] = (('time', 'j', 'i'), x_star_output[0,:,2,])
+#            ds_output['True_U_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,3,])
+#            ds_output['True_V_subinertial'] = (('time', 'j', 'i'), x_star_output[0,:,4,])
     
             ds_output['ObsL3_Eta_subinertial'] = (('time', 'j', 'i'), y_output[0,:,0,])
             ds_output['ObsL3_Theta'] = (('time', 'j', 'i'), y_output[0,:,1,])
@@ -450,13 +436,13 @@ def main() -> None:
             ds_output['ObsL3_U_subinertial'] = (('time', 'j', 'i'), y_output[0,:,3,])
             ds_output['ObsL3_V_subinertial'] = (('time', 'j', 'i'), y_output[0,:,4,])
     
-            ds_output['ObsL4_Eta_subinertial'] = (('time', 'XC', 'YC'), y_coarse_output[0,:,0,])
-            ds_output['ObsL4_Theta'] = (('time', 'XC', 'YC'), y_coarse_output[0,:,1,])
-            ds_output['ObsL4_Salt'] = (('time', 'XC', 'YC'), y_coarse_output[0,:,2,])
-            ds_output['ObsL4_U_subinertial'] = (('time', 'XC', 'YC'), y_coarse_output[0,:,3,])
-            ds_output['ObsL4_V_subinertial'] = (('time', 'XC', 'YC'), y_coarse_output[0,:,4,])
+            ds_output['ObsL4_Eta_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,0,])
+            ds_output['ObsL4_Theta'] = (('time', 'j', 'i'), y_coarse_output[0,:,1,])
+            ds_output['ObsL4_Salt'] = (('time', 'j', 'i'), y_coarse_output[0,:,2,])
+            ds_output['ObsL4_U_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,3,])
+            ds_output['ObsL4_V_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,4,])
             # path = os.path.join(save_dir, f"real_pred_ens{m:03d}.nc")
-            path = 'real_pred_hero_run.nc'
+            path = 'real_pred_square_uvguidance.nc'
 
             try: 
                 os.remove(path)

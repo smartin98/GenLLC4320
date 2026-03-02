@@ -123,7 +123,7 @@ def preprocess_patch_debug(t,i,j,fftw_filter,ds_surf,ds_uv, ds_fluxes, ds_SI, si
 
 def main() -> None:
     # Initialize distributed environment for training
-    N_ENSEMBLE = 1
+    N_ENSEMBLE = 20
     BASE_SEED = 123456
     
     DistributedManager.initialize()
@@ -146,7 +146,7 @@ def main() -> None:
     # Define inference domain
     i0, j0, t0 = 300, 550, 500 # Starting indices
 
-    save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}_adaptive_corrs_uvguidance_gamma0.5'
+    save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}_10corrs_uvguidance_tau0.3_coarse_trim12'
     os.makedirs(save_dir, exist_ok = True)
     
     t = 5
@@ -167,13 +167,13 @@ def main() -> None:
     sigma_sss_px = sigma_sss / dx
     sigma_uv_px = sigma_uv / dx
     
-    B, C, T, H, W = 1, 5, 6, 836, 836
+    B, C, T, H, W = 1, 5, 20, 836, 836
     
     
     # Temporal coarsening window used in preprocessing
     t_mean_window = 12  # 12-hourly averaging
 
-    coarse_trim = 1
+    coarse_trim = 12
 
     if dist.rank == 0:
     
@@ -346,7 +346,7 @@ def main() -> None:
     torch.distributed.broadcast(conditionings, src=0)
 
     eta = 1e-4 #1e-3
-    gamma = 5e-1
+    gamma = 1e-1
 
     #MoE
     n = 5750016
@@ -410,8 +410,8 @@ def main() -> None:
         x = sde.sample(
             (),
             steps=96,
-            corrections=3,
-            tau=0.1,
+            corrections=10,
+            tau=0.3,
             day_of_year=doy.to(device),
             second_of_day=sod.to(device),
             lon=lon.to(device),

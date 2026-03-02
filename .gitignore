@@ -8,6 +8,8 @@ movie.py
 core*
 *.avi
 *.mp4
+*.pdf
+*.nc
 *.log
 *.gif
 *.ipynb

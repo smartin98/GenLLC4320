@@ -118,6 +118,7 @@ class LLC_Diffusion_Conditioning(Dataset):
                  t_size = 9,
                  video_diffusion = False,
                  daily = False,
+                 uv_anomaly = False,
                 ):
         self.zarr_path = zarr_path
         self.channels = channels
@@ -128,11 +129,13 @@ class LLC_Diffusion_Conditioning(Dataset):
         self.t_size = t_size
         self.video_diffusion = video_diffusion
         self.daily = daily
+        self.uv_anomaly = uv_anomaly
 
         self.ds = xr.open_zarr(self.zarr_path, consolidated=False)     
 
         ds_coords = xr.open_zarr('input_data/agulhas_llc_ssh_sst_sss_taux_tauy.zarr')
         self.lon_total = ds_coords['XC'].load()
+        self.ds_uv_means = xr.open_dataset('input_data/llc4320_uv_time_means.nc')
 
         self.n_patches = self.ds.sizes['patch']
         if self.max_n_examples is not None:
@@ -171,6 +174,16 @@ class LLC_Diffusion_Conditioning(Dataset):
                         j = slice(data['patch_j'].values[0],
                                 data['patch_j'].values[-1]),
                     ).values).to(torch.float32)
+
+        if self.uv_anomaly:
+            mean_u = self.ds_uv_means['U_mean'].isel(
+                j = slice(data['patch_j'].values[0],data['patch_j'].values[-1]),
+                i_g = slice(data['patch_i'].values[0],data['patch_i'].values[-1])
+            ).values
+            mean_v = self.ds_uv_means['V_mean'].isel(
+                j_g = slice(data['patch_j'].values[0],data['patch_j'].values[-1]),
+                i = slice(data['patch_i'].values[0],data['patch_i'].values[-1])
+            ).values
         
 
         for t in range(self.t_size):
@@ -188,6 +201,16 @@ class LLC_Diffusion_Conditioning(Dataset):
         for c, channel in enumerate(self.channels):
             if (channel == 'Theta') or (channel == 'Salt'):
                 output[:,c] = output[:,c]/self.normalisations[channel]['std']
+            elif channel == 'U_subinertial':
+                if self.uv_anomaly:
+                    output[:,c] = (output[:,c] - mean_u)/self.normalisations[channel]['std']
+                else:
+                    output[:,c] = (output[:,c] - self.normalisations[channel]['mean'])/self.normalisations[channel]['std']
+            elif channel == 'V_subinertial':
+                if self.uv_anomaly:
+                    output[:,c] = (output[:,c] - mean_v)/self.normalisations[channel]['std']
+                else:
+                    output[:,c] = (output[:,c] - self.normalisations[channel]['mean'])/self.normalisations[channel]['std']
             else:
                 output[:,c] = (output[:,c] - self.normalisations[channel]['mean'])/self.normalisations[channel]['std']
 

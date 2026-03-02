@@ -171,7 +171,10 @@ class VPSDE(nn.Module):
                             torch.distributed.broadcast(z, src=0)
         
                         eps = self.eps(x, t - dt, **kwargs)
-                        delta = tau / (eps.square().mean(dim=self.dims, keepdim=True) + 1e-6)
+                        if float(t) > 0.1:
+                            delta = tau / (eps.square().mean(dim=self.dims, keepdim=True) + 1e-6)
+                        else:
+                            delta = 0.05 / (eps.square().mean(dim=self.dims, keepdim=True) + 1e-6)
                         x = x - (delta * eps + torch.sqrt(2 * delta) * z) * self.sigma(t - dt)
 
         return x.reshape(shape + self.shape)
