@@ -330,7 +330,7 @@ class DistPatchedGaussianScore(nn.Module):
 
             x_ = (x - sigma * eps) / mu
             # coarse grain sst to compare to low res SEVIRI data...
-            x_comp = temporal_mean_and_gaussian(x_, n_t = 1, sigmas = [None, 5, None, None, None])
+            x_comp = temporal_mean_and_gaussian(x_, n_t = 1, sigmas = [None, 3, None, None, None])
 
             # Likelihood (Gaussian)
             err = y_obs - x_comp[mask]

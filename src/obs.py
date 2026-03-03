@@ -574,6 +574,7 @@ def fetch_l3_sst_seviri(time, xc, yc, sst_path='/nobackup/samart18/GenLLC4320/in
 
 
     ds_sst = ds_sst.sel(lon = slice(lon_min, lon_max), lat = slice(lat_min, lat_max))
+    mask = ds_sst['quality_level'] > 3 # only keep "acceptable" or "best" quality obs...
 
     sst_lon = ds_sst['lon'].values
     sst_lat = ds_sst['lat'].values
@@ -585,27 +586,27 @@ def fetch_l3_sst_seviri(time, xc, yc, sst_path='/nobackup/samart18/GenLLC4320/in
     sst_total = np.zeros((time.shape[0],xc.shape[0], xc.shape[1]))
     
     for t in range(time.shape[0]):
-        sst = ds_sst['sea_surface_temperature'].sel(time=slice(time[t] - np.timedelta64(6, 'h'), time[t] + np.timedelta64(6, 'h'))).values
+        sst = ds_sst['sea_surface_temperature'].where(mask).sel(time=slice(time[t] - np.timedelta64(6, 'h'), time[t] + np.timedelta64(6, 'h'))).values
         
         # Create a copy to track which values to invalidate
         sst_filtered = sst.copy()
         
         # Set to NaN if any spatial neighbor is NaN
-        for i in range(sst_filtered.shape[0]):
-            nan_expanded = np.isnan(sst_filtered[i]).copy()
+       # for i in range(sst_filtered.shape[0]):
+       #     nan_expanded = np.isnan(sst_filtered[i]).copy()
             
             # Check all 4 neighbors and mark center point if any neighbor is NaN
-            has_nan_neighbor = np.zeros_like(nan_expanded, dtype=bool)
-            has_nan_neighbor[1:, :] |= nan_expanded[:-1, :]   # Check above
-            has_nan_neighbor[:-1, :] |= nan_expanded[1:, :]   # Check below
-            has_nan_neighbor[:, 1:] |= nan_expanded[:, :-1]   # Check left
-            has_nan_neighbor[:, :-1] |= nan_expanded[:, 1:]   # Check right
-            has_nan_neighbor[1:, 1:] |= nan_expanded[:-1, :-1]   # Check top-left
-            has_nan_neighbor[1:, :-1] |= nan_expanded[:-1, 1:]   # Check top-right
-            has_nan_neighbor[:-1, 1:] |= nan_expanded[1:, :-1]   # Check bottom-left
-            has_nan_neighbor[:-1, :-1] |= nan_expanded[1:, 1:]   # Check bottom-right
+       #     has_nan_neighbor = np.zeros_like(nan_expanded, dtype=bool)
+       #     has_nan_neighbor[1:, :] |= nan_expanded[:-1, :]   # Check above
+       #     has_nan_neighbor[:-1, :] |= nan_expanded[1:, :]   # Check below
+       #     has_nan_neighbor[:, 1:] |= nan_expanded[:, :-1]   # Check left
+       #     has_nan_neighbor[:, :-1] |= nan_expanded[:, 1:]   # Check right
+       #     has_nan_neighbor[1:, 1:] |= nan_expanded[:-1, :-1]   # Check top-left
+       #     has_nan_neighbor[1:, :-1] |= nan_expanded[:-1, 1:]   # Check top-right
+       #     has_nan_neighbor[:-1, 1:] |= nan_expanded[1:, :-1]   # Check bottom-left
+       #     has_nan_neighbor[:-1, :-1] |= nan_expanded[1:, 1:]   # Check bottom-right
             
-            sst_filtered[i][has_nan_neighbor] = np.nan
+       #    sst_filtered[i][has_nan_neighbor] = np.nan
         
         # Count non-NaN observations along time axis
         valid_count = np.sum(~np.isnan(sst_filtered), axis=0)
@@ -925,7 +926,7 @@ def fetch_l4_obs(time,
     print(yc.shape)
     print('opening L4 netcdfs')
 
-    # ds_sst = xr.open_mfdataset(sorted(glob(sst_dir + '/*.nc')))
+    ds_sst = xr.open_mfdataset(sorted(glob(sst_dir + '/*.nc')))
     ssh_files = sorted(glob(ssh_dir + '/*.nc'))
     sss_files = sorted(glob(sss_dir + '/*.nc'))
     ssh_files = filter_neurost_files_by_date(ssh_files, time[0] - np.timedelta64(3,'D'), time[-1] + np.timedelta64(3,'D'))
@@ -935,11 +936,11 @@ def fetch_l4_obs(time,
 
     print('finished opening L4 netcdfs')
 
-    # ds_sst = ds_sst.sel(
-    #     time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
-    #     lon = slice(lon0,lon1),
-    #     lat = slice(lat0,lat1)
-    # ).interp(time = time)
+    ds_sst = ds_sst.sel(
+        time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
+        lon = slice(lon0,lon1),
+        lat = slice(lat0,lat1)
+    ).interp(time = time)
     ds_sss = ds_sss.sel(
         time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
         lon = slice(lon0,lon1),
@@ -951,37 +952,37 @@ def fetch_l4_obs(time,
         latitude = slice(lat0,lat1)
     ).interp(time = time)
 
-    # # sst:
-    # lon_sst, lat_sst = np.meshgrid(ds_sst['lon'].values, ds_sst['lat'].values)
+    # sst:
+    lon_sst, lat_sst = np.meshgrid(ds_sst['lon'].values, ds_sst['lat'].values)
 
-    # sst_interp = np.zeros(xc.shape)
-    # for t in range(sst_interp.shape[0]):
-    #     sst_interp[t,] = interp_to_target(lat_sst, 
-    #                           lon_sst, 
-    #                           ds_sst['analysed_sst'].isel(time = t).values, 
-    #                           yc, 
-    #                           xc, 
-    #                           method='cubic')
+    sst_interp = np.zeros((time.shape[0],)+xc.shape)
+    for t in range(sst_interp.shape[0]):
+        sst_interp[t,] = interp_to_target(lat_sst, 
+                              lon_sst, 
+                              ds_sst['analysed_sst'].isel(time = t).values, 
+                              yc, 
+                              xc, 
+                              method='cubic')
 
     # construct L4 SST by compositing and smoothin L3 to avoid L3-L4 large-scale biases...
 
-    time_sst = pad_datetime(time, M = 10)
-    print('fetching L3 SST')
-    sst = fetch_l3_sst_seviri(time_sst, xc, yc, obs_year = obs_year) # retrieve the L3 SST including time padding
-    sst[sst == 0] = np.nan
-    print('finished fetching L3 obs')
-    sigma_sst = 15e3
-    dx = 1.6e3
-    sigma_sst_px = sigma_sst / dx
+    # time_sst = pad_datetime(time, M = 10)
+    # print('fetching L3 SST')
+    # sst = fetch_l3_sst_seviri(time_sst, xc, yc, obs_year = obs_year) # retrieve the L3 SST including time padding
+    # sst[sst == 0] = np.nan
+    # print('finished fetching L3 obs')
+    # sigma_sst = 15e3
+    # dx = 1.6e3
+    # sigma_sst_px = sigma_sst / dx
 
-    print('compositing L3 SST')
+    # print('compositing L3 SST')
 
-    print(sst.shape)
+    # print(sst.shape)
 
-    sst_composite = sliding_composite_smooth_time_torch(torch.from_numpy(sst).to(device).to(torch.float32), n_t = 11, sigma_space = sigma_sst_px, sigma_time = 2).cpu().numpy()
-    print('finished compositing')
+    # sst_composite = sliding_composite_smooth_time_torch(torch.from_numpy(sst).to(device).to(torch.float32), n_t = 11, sigma_space = sigma_sst_px, sigma_time = 2).cpu().numpy()
+    # print('finished compositing')
 
-    sst_interp = sst_composite[10:-10] # chop off the time padding...
+    # sst_interp = sst_composite[10:-10] # chop off the time padding...
 
     # sss:
     lon_sss, lat_sss = np.meshgrid(ds_sss['lon'].values, ds_sss['lat'].values)

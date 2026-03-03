@@ -1,5 +1,3 @@
-#### WARNING: EXCLUDED SWOT OBS TO TEST
-
 import numpy as np
 import xarray as xr
 import zarr
@@ -20,12 +18,18 @@ import torch.nn as nn
 # from typing import *
 from torch import Size, Tensor
 from tqdm import tqdm
+import argparse
+
 
 import json
 
 import sys
 sys.path.insert(0, "/nobackup/samart18/SwotDB")  # repo root, shouldn't be necessary after pip install but something goes weird with jupyter kernel...
 from SwotDB import SWOTSpatialIndex, query_swot_data
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="OSSE inference options")
+    parser.add_argument('--zero_conditionings', action = 'store_true', help = 'zero out the conditionings' )
 
 def vorticity(u,v):
     return np.gradient(v)[1] - np.gradient(u)[0]
@@ -125,6 +129,9 @@ def preprocess_patch_debug(t,i,j,fftw_filter,ds_surf,ds_uv, ds_fluxes, ds_SI, si
 
 def main() -> None:
     # Initialize distributed environment for training
+
+    args = parse_args()
+
     N_ENSEMBLE = 20
     BASE_SEED = 123456
     
@@ -148,7 +155,9 @@ def main() -> None:
     # Define inference domain
     i0, j0, t0 = 300, 550, 500 # Starting indices
 
-    save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}_10corrs_uvguidance_tau0.3_coarse_trim12_no_swot'
+    save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}_6corrs_uvguidance_tau0.3_coarse_trim12_seviri'
+    if args.zero_conditionings:
+        save_dir = save_dir + '_zero_conditioning'
     os.makedirs(save_dir, exist_ok = True)
     
     t = 5
@@ -223,6 +232,9 @@ def main() -> None:
         
         print(f"Conditionings shape: {conditionings.shape}")  # (n_patches, t, n_condition_channels)
         
+        if args.zero_conditionings:
+            conditionings = 0 * conditionings
+
         n_patches = theta_means.shape[0]
         
         # Initialize with dataset mean/std, then update to patch/time varying values for T/S to get back from anomaly space...
@@ -271,7 +283,7 @@ def main() -> None:
     
         index = SWOTSpatialIndex.load('/nobackup/samart18/SwotDB/swot_index_L3_LR_SSH_EXPERT_2.0')
         
-        mask = fetch_l3_obs(ds_patch['time'].values, ds_patch['XC'].values, ds_patch['YC'].values, swot_idx=index, modalities = ['nadir_ssh', 'sst'])
+        mask = fetch_l3_obs(ds_patch['time'].values, ds_patch['XC'].values, ds_patch['YC'].values, swot_idx=index)
     
         mask = mask[np.newaxis,].astype('bool')
     

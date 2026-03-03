@@ -115,8 +115,8 @@ def main() -> None:
     h = 256
     w = 256
     s_t = 1
-    s_h = 192#96 #192
-    s_w = 192#96 #192
+    s_h = 96 #192
+    s_w = 96 #192
 
     # L4 obs operator coarse-graining scales...
     sigma_ssh = 30e3
@@ -136,7 +136,7 @@ def main() -> None:
     # Temporal coarsening window used in preprocessing
     t_mean_window = 12  # 12-hourly averaging
 
-    coarse_trim = 1
+    coarse_trim = 12
 
     if dist.rank == 0:
     
@@ -241,7 +241,7 @@ def main() -> None:
     
         y = x_patch * mask    
         std = 0.1 * np.ones(y.shape) * mask
-    
+        std[:,:,1,] = std[:,:,1,] * 5 # increase obs error on SST to account for interpolation/noise/compositing/etc
         y = torch.from_numpy(y).to(torch.float32)
         std = torch.from_numpy(std).to(torch.float32)
         x_coarse = torch.from_numpy(x_coarse).to(torch.float32)
@@ -249,7 +249,7 @@ def main() -> None:
         y = (y - x_background) * (torch.from_numpy(mask))
 
         # further smooth to remove weird small scale OI artifacts...
-        y_coarse = temporal_mean_and_gaussian(x_coarse, n_t = 1, sigmas = [sigma_ssh_px, None, sigma_sss_px, sigma_uv_px, sigma_uv_px]).contiguous() 
+        y_coarse = temporal_mean_and_gaussian(x_coarse, n_t = 1, sigmas = [0.1 * sigma_ssh_px, 0.1 * sigma_sst_px, 0.1 * sigma_sss_px, sigma_uv_px, sigma_uv_px]).contiguous() 
         std_coarse = torch.ones_like(y_coarse) * 0.5
         y_coarse = y_coarse - x_background
         # provide only coarse SST and SSS...
@@ -442,7 +442,7 @@ def main() -> None:
             ds_output['ObsL4_U_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,3,])
             ds_output['ObsL4_V_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,4,])
             # path = os.path.join(save_dir, f"real_pred_ens{m:03d}.nc")
-            path = 'real_pred_square_uvguidance_seviri_sst.nc'
+            path = 'real_pred_square_uvguidance_seviri_sst_coarsegrain3_stride96_increased_std_sst_remss_l4.nc'
 
             try: 
                 os.remove(path)
