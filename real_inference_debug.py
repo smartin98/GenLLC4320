@@ -442,7 +442,7 @@ def main() -> None:
             ds_output['ObsL4_U_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,3,])
             ds_output['ObsL4_V_subinertial'] = (('time', 'j', 'i'), y_coarse_output[0,:,4,])
             # path = os.path.join(save_dir, f"real_pred_ens{m:03d}.nc")
-            path = 'real_pred_square_uvguidance.nc'
+            path = 'real_pred_square_uvguidance_seviri_sst.nc'
 
             try: 
                 os.remove(path)

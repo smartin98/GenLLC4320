@@ -1,3 +1,5 @@
+#### WARNING: EXCLUDED SWOT OBS TO TEST
+
 import numpy as np
 import xarray as xr
 import zarr
@@ -146,7 +148,7 @@ def main() -> None:
     # Define inference domain
     i0, j0, t0 = 300, 550, 500 # Starting indices
 
-    save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}_10corrs_uvguidance_tau0.3_coarse_trim12'
+    save_dir = f'osse_preds_i0{i0}_j0{j0}_t0{t0}_10corrs_uvguidance_tau0.3_coarse_trim12_no_swot'
     os.makedirs(save_dir, exist_ok = True)
     
     t = 5
@@ -269,7 +271,7 @@ def main() -> None:
     
         index = SWOTSpatialIndex.load('/nobackup/samart18/SwotDB/swot_index_L3_LR_SSH_EXPERT_2.0')
         
-        mask = fetch_l3_obs(ds_patch['time'].values, ds_patch['XC'].values, ds_patch['YC'].values, swot_idx=index)
+        mask = fetch_l3_obs(ds_patch['time'].values, ds_patch['XC'].values, ds_patch['YC'].values, swot_idx=index, modalities = ['nadir_ssh', 'sst'])
     
         mask = mask[np.newaxis,].astype('bool')
     

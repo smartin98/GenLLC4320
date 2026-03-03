@@ -967,7 +967,7 @@ def fetch_l4_obs(time,
 
     time_sst = pad_datetime(time, M = 10)
     print('fetching L3 SST')
-    sst = fetch_l3_sst(time_sst, xc, yc, obs_year = obs_year) # retrieve the L3 SST including time padding
+    sst = fetch_l3_sst_seviri(time_sst, xc, yc, obs_year = obs_year) # retrieve the L3 SST including time padding
     sst[sst == 0] = np.nan
     print('finished fetching L3 obs')
     sigma_sst = 15e3
