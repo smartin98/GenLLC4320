@@ -24,7 +24,7 @@ channels = ['Eta_subinertial',
             'oceQsw',
            ]
 
-dataset = LLC_Diffusion('input_data/train_agulhas_updated.zarr',
+dataset = LLC_Diffusion('input_data/train_agulhas.zarr',
                         channels = channels,
                         normalisations = base_normalisations, 
                        )
@@ -63,5 +63,5 @@ normalisations = {
     for name, mean, std in zip(channels, global_mean, global_std)
 }
 
-with open('agulhas_normalisations_updated.json', 'w') as f:
+with open('agulhas_normalisations.json', 'w') as f:
     json.dump(normalisations, f, indent=2)

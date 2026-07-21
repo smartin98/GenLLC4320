@@ -215,26 +215,29 @@ class LLC_Diffusion_Conditioning(Dataset):
                 output[:,c] = (output[:,c] - self.normalisations[channel]['mean'])/self.normalisations[channel]['std']
 
 
+        if len(self.condition_channels) > 0:
+            output_conditioning = np.zeros((self.t_size, len(self.condition_channels)), dtype=np.float32)
 
-        output_conditioning = np.zeros((self.t_size, len(self.condition_channels)), dtype=np.float32)
+            for t in range(self.t_size):
+                for c, channel in enumerate(self.condition_channels):
+                    if channel == 'Eta_superinertial': #calculate superinertial SSH
+                        output_conditioning[t,c] = np.nanmean(data['Eta'].isel(time = t).values - data['Eta_subinertial'].isel(time = t).values, axis = (-1,-2))
+                    elif (channel == 'Theta') or (channel == 'Salt'): # remove domain large-scale background T/S
+                        mean = float(data[channel].coarsen({'i':48, 'j':48},boundary='trim').mean().mean()) #calculate domain mean
+                        output_conditioning[t,c] = np.nanmean(data[channel].isel(time = t).values - mean, axis = (-1,-2))
+                    elif channel == 'oceQsw': #log transform Qsw before z score normalization
+                        output_conditioning[t,c] = np.nanmean(np.log(1 - data[channel].isel(time = t).values), axis = (-1,-2))
+                    else:
+                        output_conditioning[t,c] = np.nanmean(data[channel].isel(time = t).values, axis = (-1,-2))
 
-        for t in range(self.t_size):
             for c, channel in enumerate(self.condition_channels):
-                if channel == 'Eta_superinertial': #calculate superinertial SSH
-                    output_conditioning[t,c] = np.nanmean(data['Eta'].isel(time = t).values - data['Eta_subinertial'].isel(time = t).values, axis = (-1,-2))
-                elif (channel == 'Theta') or (channel == 'Salt'): # remove domain large-scale background T/S
-                    mean = float(data[channel].coarsen({'i':48, 'j':48},boundary='trim').mean().mean()) #calculate domain mean
-                    output_conditioning[t,c] = np.nanmean(data[channel].isel(time = t).values - mean, axis = (-1,-2))
-                elif channel == 'oceQsw': #log transform Qsw before z score normalization
-                    output_conditioning[t,c] = np.nanmean(np.log(1 - data[channel].isel(time = t).values), axis = (-1,-2))
+                if (channel == 'Theta') or (channel == 'Salt'):
+                    output_conditioning[:,c] = output_conditioning[:,c]/self.normalisations[channel]['std']
                 else:
-                    output_conditioning[t,c] = np.nanmean(data[channel].isel(time = t).values, axis = (-1,-2))
+                    output_conditioning[:,c] = (output_conditioning[:,c] - self.normalisations[channel]['mean'])/self.normalisations[channel]['std']
 
-        for c, channel in enumerate(self.condition_channels):
-            if (channel == 'Theta') or (channel == 'Salt'):
-                output_conditioning[:,c] = output_conditioning[:,c]/self.normalisations[channel]['std']
-            else:
-                output_conditioning[:,c] = (output_conditioning[:,c] - self.normalisations[channel]['mean'])/self.normalisations[channel]['std']
+        else:
+            output_conditioning = np.zeros((self.t_size, 1), dtype=np.float32)
 
         if self.size < 256:
             i_start = np.random.randint(0, 256 - self.size + 1)

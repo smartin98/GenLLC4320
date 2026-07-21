@@ -187,7 +187,7 @@ def interpolate_swath_to_gcm(sat_lon, sat_lat, sat_data, gcm_lon, gcm_lat,
         
     return interpolated
 
-def fetch_swot_obs(swot_idx, time, xc, yc, obs_year = None):
+def fetch_swot_obs(swot_idx, time, xc, yc, obs_year = None, drop_center = False):
     
     if obs_year is not None:
         time = override_year(time, obs_year)
@@ -216,35 +216,40 @@ def fetch_swot_obs(swot_idx, time, xc, yc, obs_year = None):
                               variables=['ssha_unfiltered'],
                               mask_nadir = True,
                              )
-
     total_mask = np.zeros((time.shape[0], xc.shape[0], yc.shape[1]))
     total_vals = np.zeros((time.shape[0], xc.shape[0], yc.shape[1]))
+    
+    if ds_swot is not None:
+        ds_swot['longitude'] = ((ds_swot['longitude'] + 180) % 360) - 180
 
-    for t in range(time.shape[0]):
-        time_start = time[t] - dt / 2
-        time_end = time[t] + dt / 2
-        ds_subset = ds_swot.isel(num_lines=(ds_swot.time >= time_start) & (ds_swot.time <= time_end))
+        for t in range(time.shape[0]):
+            time_start = time[t] - dt / 2
+            time_end = time[t] + dt / 2
+            ds_subset = ds_swot.isel(num_lines=(ds_swot.time >= time_start) & (ds_swot.time <= time_end))
+    
+            if ds_subset.sizes["num_lines"] <= 5:
+                continue
+    
+            grid_lat = yc.swapaxes(0,1)
+            grid_lon = xc.swapaxes(0,1)
+            obs_lat = ds_subset['latitude'].values
+            obs_lon = ds_subset['longitude'].values
+            obs_val = ds_subset['ssha_unfiltered'].values
+    
+            val = interpolate_swath_to_gcm(obs_lon, obs_lat, obs_val, 
+                                      grid_lon, grid_lat,
+                                      method='nearest', 
+                                      max_distance=0.02)
+    
+            total_vals[t,] = val.swapaxes(0,1)
+    
+            mask = ~np.isnan(val.swapaxes(0,1)) 
+            total_mask[t,] = mask
 
-        if ds_subset.sizes["num_lines"] <= 5:
-            continue
-
-        grid_lat = yc.swapaxes(0,1)
-        grid_lon = xc.swapaxes(0,1)
-        obs_lat = ds_subset['latitude'].values
-        obs_lon = ds_subset['longitude'].values
-        obs_val = ds_subset['ssha_unfiltered'].values
-
-        val = interpolate_swath_to_gcm(obs_lon, obs_lat, obs_val, 
-                                  grid_lon, grid_lat,
-                                  method='nearest', 
-                                  max_distance=0.02)
-
-        total_vals[t,] = val.swapaxes(0,1)
-
-        mask = ~np.isnan(val.swapaxes(0,1)) 
-        total_mask[t,] = mask
+    if drop_center: # optionally drop SWOT obs on center time step to withhold for eval
+        total_mask[2,] = 0
+        total_vals[2,] = 0
       
-
     return total_mask, total_vals
 
 def segment_track_by_time(t, max_dt_seconds=3600):
@@ -488,6 +493,7 @@ def fetch_nadir_ssh(nadir_dir, time, xc, yc, exclude_sats = None, obs_year = 202
 
     ssh_files = list_obs_files('/nobackup/samart18/GenLLC4320/input_data/cmems_sla', pd.Timestamp(time_min), pd.Timestamp(time_max), exclude_sats = exclude_sats)
     ds_interped = open_and_upsample_nadirs(ssh_files, upsample_factor = 10)
+    ds_interped['longitude'] = ((ds_interped['longitude'] + 180) % 360) - 180
 
     mask_lon = (ds_interped['longitude'] > lon_min) & (ds_interped['longitude'] < lon_max)
     mask_lat = (ds_interped['latitude'] > lat_min) & (ds_interped['latitude'] < lat_max)
@@ -679,18 +685,18 @@ def random_tracks_mask(
 
     return (mask > 0).astype(int)
 
-def fetch_l3_obs(time, xc, yc, swot_idx = None, obs_year = 2024, modalities = ['swot_ssh', 'nadir_ssh', 'sst'], C = 5, return_obs = False, exclude_sats = None, nadir_path = '/nobackup/samart18/GenLLC4320/input_data/'):
+def fetch_l3_obs(time, xc, yc, swot_idx = None, obs_year = 2024, modalities = ['swot_ssh', 'nadir_ssh', 'sst'], C = 5, return_obs = False, exclude_sats = None, nadir_path = '/nobackup/samart18/GenLLC4320/input_data/', drop_center = False):
     masks = []
     vals = []
 
+    if swot_idx is None:
+        raise ValueError("need to pass a SWOT index to swot_idx.")
+
+    swot_mask, swot_obs = fetch_swot_obs(swot_idx, time, xc, yc, obs_year = obs_year, drop_center = drop_center)
+
+    swot_obs[np.isnan(swot_obs)] = 0
+
     if 'swot_ssh' in modalities:
-        if swot_idx is None:
-            raise ValueError("if swot_ssh is a modality, need to pass a SWOT index to swot_idx.")
-
-        swot_mask, swot_obs = fetch_swot_obs(swot_idx, time, xc, yc, obs_year = obs_year)
-
-        swot_obs[np.isnan(swot_obs)] = 0
-
         mask_out = np.zeros((time.shape[0], C, xc.shape[0], xc.shape[1]), dtype=swot_mask.dtype)
         mask_out[:,0] = swot_mask # insert SWOT mask in SSH channel...
 
@@ -916,116 +922,110 @@ def fetch_l4_obs(time,
     if obs_year is not None:
         time = override_year(time, obs_year)
 
-    lon0 = np.min(xc) - 1
-    lon1 = np.max(xc) + 1
-    lat0 = np.min(yc) - 1
-    lat1 = np.max(yc) + 1
+    lon0 = np.min(xc) - 0.25
+    lon1 = np.max(xc) + 0.25
+    lat0 = np.min(yc) - 0.25
+    lat1 = np.max(yc) + 0.25
 
 
     print(xc.shape)
     print(yc.shape)
     print('opening L4 netcdfs')
+    if sst_dir is not None:
+        ds_sst = xr.open_mfdataset(sorted(glob(sst_dir + '/*.nc')))
+        ds_sst = ds_sst.sel(
+            time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
+            lon = slice(lon0,lon1),
+            lat = slice(lat0,lat1)
+        ).interp(time = time)
 
-    ds_sst = xr.open_mfdataset(sorted(glob(sst_dir + '/*.nc')))
-    ssh_files = sorted(glob(ssh_dir + '/*.nc'))
-    sss_files = sorted(glob(sss_dir + '/*.nc'))
-    ssh_files = filter_neurost_files_by_date(ssh_files, time[0] - np.timedelta64(3,'D'), time[-1] + np.timedelta64(3,'D'))
-    sss_files = filter_sss_files_by_date(sss_files, time[0] - np.timedelta64(3,'D'), time[-1] + np.timedelta64(3,'D'))
-    ds_sss = xr.open_mfdataset(sss_files)
-    ds_ssh = xr.open_mfdataset(ssh_files)
+        # sst:
+        lon_sst, lat_sst = np.meshgrid(ds_sst['lon'].values, ds_sst['lat'].values)
+    
+        sst_interp = np.zeros((time.shape[0],)+xc.shape)
+        for t in range(sst_interp.shape[0]):
+            sst_interp[t,] = interp_to_target(lat_sst, 
+                                  lon_sst, 
+                                  ds_sst['analysed_sst'].isel(time = t).values, 
+                                  yc, 
+                                  xc, 
+                                      method='cubic')
+    else:
+        sst_interp = None
+        
+    if ssh_dir is not None:
+        ssh_files = sorted(glob(ssh_dir + '/*.nc'))
+        ssh_files = filter_neurost_files_by_date(ssh_files, time[0] - np.timedelta64(3,'D'), time[-1] + np.timedelta64(3,'D'))
+        ds_ssh = xr.open_mfdataset(ssh_files)
 
-    print('finished opening L4 netcdfs')
+        ds_ssh['longitude'] = ((ds_ssh['longitude'] + 180) % 360) - 180
+        ds_ssh = ds_ssh.sortby('longitude')
 
-    ds_sst = ds_sst.sel(
-        time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
-        lon = slice(lon0,lon1),
-        lat = slice(lat0,lat1)
-    ).interp(time = time)
-    ds_sss = ds_sss.sel(
-        time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
-        lon = slice(lon0,lon1),
-        lat = slice(lat0,lat1)
-    ).interp(time = time)
-    ds_ssh = ds_ssh.sel(
-        time = slice(time[0] - np.timedelta64(2,'D'), time[-1] + np.timedelta64(1,'D')),
-        longitude = slice(lon0,lon1),
-        latitude = slice(lat0,lat1)
-    ).interp(time = time)
+        ds_ssh = ds_ssh.sel(
+            time = slice(time[0] - np.timedelta64(2,'D'), time[-1] + np.timedelta64(1,'D')),
+            longitude = slice(lon0,lon1),
+            latitude = slice(lat0,lat1)
+        ).interp(time = time)
 
-    # sst:
-    lon_sst, lat_sst = np.meshgrid(ds_sst['lon'].values, ds_sst['lat'].values)
+        lon_ssh, lat_ssh = np.meshgrid(ds_ssh['longitude'].values, ds_ssh['latitude'].values)
 
-    sst_interp = np.zeros((time.shape[0],)+xc.shape)
-    for t in range(sst_interp.shape[0]):
-        sst_interp[t,] = interp_to_target(lat_sst, 
-                              lon_sst, 
-                              ds_sst['analysed_sst'].isel(time = t).values, 
-                              yc, 
-                              xc, 
-                              method='cubic')
+        ssh_interp = np.zeros((time.shape[0],)+xc.shape)
+        for t in range(ssh_interp.shape[0]):
+            ssh_interp[t,] = interp_to_target(lat_ssh, 
+                                  lon_ssh, 
+                                  ds_ssh['sla'].isel(time = t).values, 
+                                  yc, 
+                                  xc, 
+                                  method='linear')
+    
+        u_interp = np.zeros((time.shape[0],)+xc.shape)
+        for t in range(u_interp.shape[0]):
+            u_interp[t,] = interp_to_target(lat_ssh, 
+                                  lon_ssh, 
+                                  ds_ssh['ugosa'].isel(time = t).values, 
+                                  yc, 
+                                  xc, 
+                                  method='linear')
+    
+        v_interp = np.zeros((time.shape[0],)+xc.shape)
+        for t in range(v_interp.shape[0]):
+            v_interp[t,] = interp_to_target(lat_ssh, 
+                                  lon_ssh, 
+                                  ds_ssh['vgosa'].isel(time = t).values, 
+                                  yc, 
+                                  xc, 
+                                  method='linear')
+    else:
+        ssh_interp = None
+        u_interp = None
+        v_interp = None
 
-    # construct L4 SST by compositing and smoothin L3 to avoid L3-L4 large-scale biases...
+    if sss_dir is not None:
+        sss_files = sorted(glob(sss_dir + '/*.nc'))
+        sss_files = filter_sss_files_by_date(sss_files, time[0] - np.timedelta64(3,'D'), time[-1] + np.timedelta64(3,'D'))
+        ds_sss = xr.open_mfdataset(sss_files)
+    
+        ds_sss['lon'] = ((ds_sss['lon'] + 180) % 360) - 180
+        ds_sss = ds_sss.sortby('lon')
 
-    # time_sst = pad_datetime(time, M = 10)
-    # print('fetching L3 SST')
-    # sst = fetch_l3_sst_seviri(time_sst, xc, yc, obs_year = obs_year) # retrieve the L3 SST including time padding
-    # sst[sst == 0] = np.nan
-    # print('finished fetching L3 obs')
-    # sigma_sst = 15e3
-    # dx = 1.6e3
-    # sigma_sst_px = sigma_sst / dx
+        ds_sss = ds_sss.sel(
+            time = slice(time[0] - np.timedelta64(1,'D'), time[-1] + np.timedelta64(1,'D')),
+            lon = slice(lon0,lon1),
+            lat = slice(lat0,lat1)
+        ).interp(time = time)
 
-    # print('compositing L3 SST')
+        lon_sss, lat_sss = np.meshgrid(ds_sss['lon'].values, ds_sss['lat'].values)
 
-    # print(sst.shape)
-
-    # sst_composite = sliding_composite_smooth_time_torch(torch.from_numpy(sst).to(device).to(torch.float32), n_t = 11, sigma_space = sigma_sst_px, sigma_time = 2).cpu().numpy()
-    # print('finished compositing')
-
-    # sst_interp = sst_composite[10:-10] # chop off the time padding...
-
-    # sss:
-    lon_sss, lat_sss = np.meshgrid(ds_sss['lon'].values, ds_sss['lat'].values)
-
-    sss_interp = np.zeros(sst_interp.shape)
-    for t in range(sst_interp.shape[0]):
-        sss_interp[t,] = interp_to_target(lat_sss, 
-                              lon_sss, 
-                              ds_sss['sos'].isel(time = t).values, 
-                              yc, 
-                              xc, 
-                              method='cubic')
-
-
-    # ssh:
-    lon_ssh, lat_ssh = np.meshgrid(ds_ssh['longitude'].values, ds_ssh['latitude'].values)
-
-    ssh_interp = np.zeros(sst_interp.shape)
-    for t in range(sst_interp.shape[0]):
-        ssh_interp[t,] = interp_to_target(lat_ssh, 
-                              lon_ssh, 
-                              ds_ssh['sla'].isel(time = t).values, 
-                              yc, 
-                              xc, 
-                              method='cubic')
-
-    u_interp = np.zeros(sst_interp.shape)
-    for t in range(sst_interp.shape[0]):
-        u_interp[t,] = interp_to_target(lat_ssh, 
-                              lon_ssh, 
-                              ds_ssh['ugos'].isel(time = t).values, 
-                              yc, 
-                              xc, 
-                              method='cubic')
-
-    v_interp = np.zeros(sst_interp.shape)
-    for t in range(sst_interp.shape[0]):
-        v_interp[t,] = interp_to_target(lat_ssh, 
-                              lon_ssh, 
-                              ds_ssh['vgos'].isel(time = t).values, 
-                              yc, 
-                              xc, 
-                              method='cubic')
+        sss_interp = np.zeros((time.shape[0],)+xc.shape)
+        for t in range(sss_interp.shape[0]):
+            sss_interp[t,] = interp_to_target(lat_sss, 
+                                  lon_sss, 
+                                  ds_sss['sos'].isel(time = t).values, 
+                                  yc, 
+                                  xc, 
+                                  method='cubic')
+    else:
+        sss_interp = None
 
     return ssh_interp, sst_interp, sss_interp, u_interp, v_interp
 

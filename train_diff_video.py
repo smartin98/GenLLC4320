@@ -8,12 +8,10 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.tensorboard import SummaryWriter
 from hydra.core.hydra_config import HydraConfig
 from physicsnemo import Module
-# from physicsnemo.models.diffusion import SongUNet, EDMPrecond
 
 from physicsnemo.distributed import DistributedManager
 from physicsnemo.utils.generative import InfiniteSampler
 
-# from physicsnemo.metrics.diffusion import EDMLoss
 from src.models import *
 from src.preconditioning import *
 from src.losses import *
@@ -23,7 +21,6 @@ from physicsnemo.launch.logging import PythonLogger, RankZeroLoggingWrapper
 from physicsnemo.launch.utils import (
     load_checkpoint,
     save_checkpoint,
-    # get_checkpoint_dir,
 )
 import fsspec
 import fsspec.utils
@@ -78,7 +75,7 @@ def get_checkpoint_dir(base_dir: str, model_name: str) -> str:
         return os.path.join(base_dir, top_level_dir)
 
 
-# Train the CorrDiff model using the configurations in "conf/config_training.yaml"
+# Train using the config
 @hydra.main(version_base="1.2", config_path="conf", config_name="config_training_LLC4320_video")
 def main(cfg: DictConfig) -> None:
     seed = 0
@@ -88,8 +85,6 @@ def main(cfg: DictConfig) -> None:
 
     ema_halflife_kimg=500
     ema_rampup_ratio=0.05
-
-    
 
     # Initialize distributed environment for training
     DistributedManager.initialize()
@@ -107,10 +102,6 @@ def main(cfg: DictConfig) -> None:
     sigma_min = cfg.training.hp.sigma_min
     sigma_max = cfg.training.hp.sigma_max
 
-    # dataset_cfg = OmegaConf.to_container(cfg.dataset)  # TODO needs better handling
-
-    # Register custom dataset if specified in config
-    # register_dataset(cfg.dataset.type)
     logger0.info(f"Using dataset: LLC4320")
 
     
@@ -135,25 +126,27 @@ def main(cfg: DictConfig) -> None:
 
     # Instantiate the dataset
 
-    with open('agulhas_normalisations_updated.json', 'r') as file:
+    with open('agulhas_normalisations.json', 'r') as file:
         normalisations = json.load(file)
 
-    dataset_train = LLC_Diffusion_Conditioning('input_data/train_agulhas_updated.zarr',
+    dataset_train = LLC_Diffusion_Conditioning('input_data/train_agulhas.zarr',
                             channels = ['Eta_subinertial','Theta','Salt','U_subinertial','V_subinertial'],
                             condition_channels = ['oceTAUX', 'oceTAUY', 'oceQsw'],
                             normalisations = normalisations,
                             t_size = 5,
                             video_diffusion = True,
                             size = 256,
+                            uv_anomaly = True,
                           )
 
-    dataset_val = LLC_Diffusion_Conditioning('input_data/val_agulhas_updated.zarr',
+    dataset_val = LLC_Diffusion_Conditioning('input_data/val_agulhas.zarr',
                             channels = ['Eta_subinertial','Theta','Salt','U_subinertial','V_subinertial'],
-                            condition_channels = ['oceTAUX', 'oceTAUY', 'oceQsw'],
+                            condition_channels =  ['oceTAUX', 'oceTAUY', 'oceQsw'],
                             normalisations = normalisations,
                             t_size = 5,
                             video_diffusion = True,
                             size = 256,
+                            uv_anomaly = True,
                           )
 
     def worker_init_fn(worker_id):
@@ -219,7 +212,6 @@ def main(cfg: DictConfig) -> None:
             "img_channels": len(dataset_train.channels),
             "img_resolution": dataset_train.size,
             "use_fp16": fp16,
-            # "checkpoint_level": songunet_checkpoint_level,
             "num_blocks": 3,
             "model_channels": 128,
             "attn_resolutions": [32,16],
@@ -230,8 +222,6 @@ def main(cfg: DictConfig) -> None:
             "add_positional_encoding": False,
             "add_calendar_embedding": True,
         }
-    # if hasattr(cfg.model, "model_args"):  # override defaults from config file
-    #     model_args.update(OmegaConf.to_container(cfg.model.model_args))
     
     model = EDMVideoPrecondEmbeddings(
         sigma_min = sigma_min, # following Karras et al. to prevent instability at zero noise level.
@@ -253,7 +243,6 @@ def main(cfg: DictConfig) -> None:
 
     # Instantiate the loss function
     loss_fn = EDMVideoLossLogUniform(sigma_min = sigma_min, sigma_max = sigma_max)
-    
 
     # Instantiate the optimizer
     optimizer = torch.optim.Adam(
@@ -368,14 +357,6 @@ def main(cfg: DictConfig) -> None:
 
         # Update weights.
         lr_rampup = cfg.training.hp.lr_rampup  # ramp up the learning rate
-        # for g in optimizer.param_groups:
-        #     if lr_rampup > 0:
-        #         g["lr"] = cfg.training.hp.lr * min(cur_nimg / lr_rampup, 1)
-        #     if cur_nimg >= lr_rampup:
-        #         g["lr"] *= cfg.training.hp.lr_decay ** ((cur_nimg - lr_rampup) // 1e6)
-        #     current_lr = g["lr"]
-        #     if dist.rank == 0:
-        #         writer.add_scalar("learning_rate", current_lr, cur_nimg)
         total_nimg = cfg.training.hp.training_duration
         ramp = cfg.training.hp.lr_rampup
         base_lr = cfg.training.hp.lr
@@ -447,7 +428,6 @@ def main(cfg: DictConfig) -> None:
 
                     loss_valid = (
                         loss_valid.mean()
-                       # / (batch_size_per_gpu * dataset_train.t_size * len(dataset_train.channels) * dataset_train.size ** 2)
                     ).cpu().item()
                     valid_loss_accum += loss_valid / cfg.training.io.validation_steps
 
@@ -461,61 +441,6 @@ def main(cfg: DictConfig) -> None:
             if dist.rank == 0:
                 writer.add_scalar("validation_loss", average_valid_loss, cur_nimg)
             logger0.info(f"validation_loss {average_valid_loss:.4f}")
-
-
-        # # Validation
-        # if val_iterator is not None:
-        #     valid_loss_accum = 0
-        #     if is_time_for_periodic_task(
-        #         cur_nimg,
-        #         cfg.training.io.validation_freq,
-        #         done,
-        #         cfg.training.hp.total_batch_size,
-        #         dist.rank,
-        #     ):
-        #         logger0.info("starting validation")
-        #         with torch.no_grad():
-        #             for _ in range(cfg.training.io.validation_steps):
-        #                 img_clean_valid = next(
-        #                     val_iterator
-        #                 )
-
-        #                 img_clean_valid = (
-        #                     img_clean_valid.to(dist.device)
-        #                     .to(torch.float32)
-        #                     .contiguous()
-        #                 )
-                        
-        #                 loss_valid_kwargs = {
-        #                     "net": model,
-        #                     "images": img_clean_valid,
-        #                 }
-                        
-        #                 loss_valid = loss_fn(**loss_valid_kwargs)
-        #                 loss_valid = (
-        #                     (loss_valid.sum() / (batch_size_per_gpu * len(dataset_train.channels) * dataset_train.size ** 2)).cpu().item()
-        #                 )
-        #                 valid_loss_accum += (
-        #                     loss_valid / cfg.training.io.validation_steps
-        #                 )
-        #             valid_loss_sum = torch.tensor(
-        #                 [valid_loss_accum], device=dist.device
-        #             )
-        #             logger0.info("about to do validation all reduce")
-        #             if dist.world_size > 1:
-        #                 torch.distributed.barrier()
-        #                 torch.distributed.all_reduce(
-        #                     valid_loss_sum, op=torch.distributed.ReduceOp.SUM
-        #                 )
-        #             logger0.info("finished validation all reduce")
-        #             average_valid_loss = valid_loss_sum / dist.world_size
-        #             if dist.rank == 0:
-        #                 writer.add_scalar(
-        #                     "validation_loss", average_valid_loss, cur_nimg
-        #                 )
-
-        # if dist.world_size > 1:
-        #     torch.distributed.barrier()
 
         if is_time_for_periodic_task(
             cur_nimg,
@@ -549,12 +474,7 @@ def main(cfg: DictConfig) -> None:
             logger0.info(" ".join(fields))
             if torch.cuda.is_available():
                 torch.cuda.reset_peak_memory_stats()
-        # logger0.info("doing torch dist barrier...")
-        # Save checkpoints
-        # if dist.world_size > 1:
-        #     torch.distributed.barrier()
-
-        # logger0.info("finished torch dist barrier...")
+        
         if is_time_for_periodic_task(
             cur_nimg,
             cfg.training.io.save_checkpoint_freq,
@@ -563,14 +483,12 @@ def main(cfg: DictConfig) -> None:
             dist.rank,
             rank_0_only=True,
         ):
- #           logger0.info(f"saving checkpoint on rank {dist.rank}")
             save_checkpoint(
                 path=checkpoint_dir,
                 models=model,
                 optimizer=optimizer,
                 epoch=cur_nimg,
             )
- #           logger0.info("saving EMA checkpoint on rank {dist.rank}")
 
             save_checkpoint(
                 path=checkpoint_dir + '_ema',
@@ -579,18 +497,9 @@ def main(cfg: DictConfig) -> None:
                 epoch=cur_nimg,
             )
 
-            # # Retain only the recent n checkpoints, if desired
-            # if cfg.training.io.save_n_recent_checkpoints > 0:
-            #     for suffix in [".mdlus", ".pt"]:
-            #         ckpts = checkpoint_list(checkpoint_dir, suffix=suffix)
-            #         while len(ckpts) > cfg.training.io.save_n_recent_checkpoints:
-            #             os.remove(os.path.join(checkpoint_dir, ckpts[0]))
-            #             ckpts = ckpts[1:]
-#        logger0.info("doing another torch dist barrier")
+
         if dist.world_size > 1:
             torch.distributed.barrier()
-#        logger0.info("continuing to next step")
-#        check_deadlock(dist.rank, timeout=60)
 
     # Done.
     logger0.info("Training Completed.")

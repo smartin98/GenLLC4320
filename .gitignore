@@ -1,3 +1,5 @@
+diagnostics/
+paper_figs/
 input_data/
 outputs/
 plots*
@@ -12,10 +14,19 @@ core*
 *.nc
 *.log
 *.gif
-*.ipynb
+*.csv
 tensorboard/
 osse_preds*
 *.png
+real_*
+osse*
+neurost*
+osm_plots*
+frames/
+llc*
+devel/
+
+
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

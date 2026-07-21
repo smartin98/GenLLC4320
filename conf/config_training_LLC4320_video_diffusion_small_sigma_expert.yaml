@@ -25,7 +25,7 @@ hydra:
 
 # Training parameters
 job: 
-   name: agulhas_llc4320_5step_256x256_small_sigma_expert_1e-3_1_bignet_sigdata1
+   name: agulhas_llc4320_5step_256x256_small_sigma_expert_1e-3_1_bignet_sigdata1_finaltrain_no_fluxes
 training:
     perf:
         fp_optimizations: amp-bf16
