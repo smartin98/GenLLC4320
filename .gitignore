@@ -15,6 +15,7 @@ core*
 *.log
 *.gif
 *.csv
+*.zip
 tensorboard/
 osse_preds*
 *.png
